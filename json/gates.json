@@ -1,0 +1,8 @@
+{
+  "gate" : {
+    "cmdMode": "iGateModeID",
+    "cmdGate": "iGateCmdID"
+  },
+  "cmdMode": "icmdModeGate",
+  "cmdGate": "icmdGate"
+}

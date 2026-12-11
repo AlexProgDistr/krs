@@ -1,0 +1,8 @@
+{
+  "light" : {
+    "cmdMode": "iLightModeID",
+    "cmdLight": "iLightCmdID"
+  },
+  "cmdMode": "iCmdModeLight",
+  "cmdLight": "iCmdLight"
+}
