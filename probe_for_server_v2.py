@@ -57,7 +57,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     global TAGS_LIGHT_SUBSCRIBE
     with open("./json/light_subscribe.json", "r", encoding="utf-8") as file:
         data = json.load(file)
-    TAGS_LIGHT_SUBSCRIBE = {light: BASE_NODE_ID + data[light] for light in data},
+    TAGS_LIGHT_SUBSCRIBE = {light: BASE_NODE_ID + data[light] for light in data}
 
     # Теги команд управления освещением
     global TAGS_LIGHT_CONTROL

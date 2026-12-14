@@ -1,15 +1,47 @@
 """Заглушка контроллера ПЛК — имитация OPCUA-подключения.
 
-Классы повторяют интерфейс asyncua, используемый в probe.py:
+Классы повторяют интерфейс asyncua, используемый в probe_for_server_v2.py:
 - FakeClient.get_node() / create_subscription() / write_values()
 - FakeSubscription.subscribe_data_change() / delete()
 - FakeNode.nodeid
+
+Поведение имитируется по протоколу рольставен МХЗ (llm/info.md):
+- команда cmdGate: 0 — нет команды/остановить, 1 — открыть, 2 — закрыть;
+- команда cmdMode: 0 — автоматическое управление, 1 — ручное от СВП
+  (движение не запускает и в статусе не отражается: биты 7 и 8 всегда 0);
+- номер рольставни 0 — команда адресована всем рольставням;
+- статус рольставни — битовая маска:
+    бит 0 (1) — концевик-закрытия (1 — закрыта),
+    бит 1 (2) — концевик-открытия (1 — открыта),
+    бит 2 (4) — привод закрытия (1 — закрывается),
+    бит 3 (8) — привод открытия (1 — открывается);
+  биты 4-6 (неисправности, блокировка) заглушкой не имитируются.
 """
 
 import asyncio
 from typing import Any
 
 from asyncua import ua
+
+from settings import BASE_NODE_ID
+
+# Коды команды cmdGate (llm/info.md)
+CMD_GATE_STOP = 0   # нет команды / остановить
+CMD_GATE_OPEN = 1   # команда на открытие
+CMD_GATE_CLOSE = 2  # команда на закрытие
+
+# Номер рольставни «для всех» и перечень рольставней МХЗ
+GATE_ALL = 0
+ALL_GATES = (1, 2, 3)
+
+# Биты статуса рольставни (llm/info.md)
+BIT_CLOSED = 0b00000001  # бит 0: концевик-закрытия (1 — закрыта)
+BIT_OPENED = 0b00000010  # бит 1: концевик-открытия (1 — открыта)
+BIT_CLOSING = 0b00000100  # бит 2: привод закрытия (1 — закрывается)
+BIT_OPENING = 0b00001000  # бит 3: привод открытия (1 — открывается)
+
+# Время движения рольставни от концевика до концевика, с
+GATE_TRAVEL_TIME = 2.0
 
 
 class FakeNode:
@@ -58,13 +90,15 @@ class FakeSubscription:
 
 
 class FakeClient:
-    """Имитация asyncua.Client: хранилище тегов + реакция на команды управления воротами."""
+    """Имитация asyncua.Client: хранилище тегов + реакция на команды управления рольставнями."""
 
     def __init__(self, url: str = "") -> None:
         self.url = url
-        self._values: dict[str, Any] = {}   # nodeid -> значение тега
-        self._dirty: set[str] = set()       # изменённые с последнего уведомления теги
+        self._values: dict[str, Any] = {}    # nodeid -> значение тега
+        self._dirty: set[str] = set()        # изменённые с последнего уведомления теги
         self._subscriptions: list[FakeSubscription] = []
+        self._gate_tasks: dict[int, asyncio.Task] = {}  # номер рольставни -> задача движения
+        self._gate_modes: dict[int, int] = {}           # номер рольставни -> режим управления
 
     # --- контекстный менеджер ---
     async def __aenter__(self) -> "FakeClient":
@@ -73,11 +107,13 @@ class FakeClient:
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
-        """Имитация отключения: удаляет все подписки."""
+        """Имитация отключения: останавливает подписки и незавершённое движение рольставен."""
         for sub in self._subscriptions:
             await sub.delete()
+        for task in self._gate_tasks.values():
+            task.cancel()
 
-    # --- API, используемое probe.py ---
+    # --- API, используемое сервером ---
     def get_node(self, nodeid: str) -> FakeNode:
         """Возвращает ноду, при первом обращении создаёт значение по умолчанию."""
         if nodeid not in self._values:
@@ -92,23 +128,36 @@ class FakeClient:
         return sub
 
     async def write_values(self, nodes: list[FakeNode], values: list) -> None:
-        """Имитация записи: обновляет хранилище тегов и запускает реакцию ворот."""
+        """Имитация записи: обновляет хранилище тегов и обрабатывает команды.
+
+        Пара тегов команды приходит одной записью (см. utils/write_tag.py):
+        - cmdGate: iGateCmdID (номер рольставни) + icmdGate (код команды);
+        - cmdMode: iGateModeID (номер рольставни) + icmdModeGate (код режима).
+        """
         gate_num: int | None = None
         command: int | None = None
+        mode_num: int | None = None
+        mode: int | None = None
+
         for node, value in zip(nodes, values):
             value = self._unwrap(value)
             self._values[node.nodeid] = value
             self._dirty.add(node.nodeid)
-            if node.nodeid.endswith(("iGateCmdID", "iGateModeID")):
+            if node.nodeid.endswith("iGateCmdID"):
                 gate_num = int(value)
-            elif node.nodeid.endswith(("icmdGate", "icmdModeGate")):
-                command = int(value)
             elif node.nodeid.endswith("icmdGate"):
                 command = int(value)
-        if gate_num is not None and command is not None:
-            asyncio.create_task(self._simulate_gate(gate_num, command))
+            elif node.nodeid.endswith("iGateModeID"):
+                mode_num = int(value)
+            elif node.nodeid.endswith("icmdModeGate"):
+                mode = int(value)
 
-    # --- внутренние методы ---
+        if gate_num is not None and command is not None:
+            self._handle_gate_command(gate_num, command)
+        if mode_num is not None and mode is not None:
+            self._handle_mode_command(mode_num, mode)
+
+    # --- доступ к значениям тегов ---
     @staticmethod
     def _unwrap(value: Any) -> Any:
         """Извлекает значение из ua.DataValue, если значение упаковано."""
@@ -127,21 +176,83 @@ class FakeClient:
 
     @staticmethod
     def _default(nodeid: str) -> Any:
-        """Стартовое значение тега: температура 20.0, остальное 0."""
+        """Стартовое значение тега: температура 20.0, статус рольставни — «закрыта», остальное 0."""
         if "Temp" in nodeid:
             return 20.0
+        if "iStatusGate" in nodeid:
+            return BIT_CLOSED
         return 0
 
-    async def _simulate_gate(self, gate_num: int, command: int) -> None:
-        """Имитирует срабатывание ворот: статус 'в движении', затем итоговый статус.
+    # --- обработка команд по протоколу МХЗ ---
+    def _handle_gate_command(self, gate_num: int, command: int) -> None:
+        """Обрабатывает команду cmdGate: gate_num == 0 — для всех рольставней сразу."""
+        for gate in self._target_gates(gate_num):
+            self._move_gate(gate, command)
 
-        :param gate_num: номер ворот
-        :param command:  код команды управления воротами
+    def _handle_mode_command(self, gate_num: int, mode: int) -> None:
+        """Обрабатывает команду cmdMode — запоминает режим управления рольставнями.
+
+        Движение не запускается. По примечанию к llm/info.md биты 7 и 8
+        статуса всегда равны 0, поэтому режим в статусе не отражается.
         """
-        from settings import BASE_NODE_ID
-        status_id = f"{BASE_NODE_ID}iStatusGate{gate_num}"
-        self._values[status_id] = 1  # "в движении"
+        for gate in self._target_gates(gate_num):
+            self._gate_modes[gate] = mode
+
+    @staticmethod
+    def _target_gates(gate_num: int) -> tuple[int, ...]:
+        """Список рольставней, к которым адресована команда (0 — ко всем)."""
+        return ALL_GATES if gate_num == GATE_ALL else (gate_num,)
+
+    def _gate_status_id(self, gate: int) -> str:
+        """nodeid тега статуса рольставни с заданным номером."""
+        return f"{BASE_NODE_ID}iStatusGate{gate}"
+
+    def _get_gate_status(self, gate: int) -> int:
+        """Текущий статус рольставни (тег создаётся при первом обращении)."""
+        status_id = self._gate_status_id(gate)
+        if status_id not in self._values:
+            self._values[status_id] = self._default(status_id)
+        return int(self._values[status_id])
+
+    def _set_gate_status(self, gate: int, status: int) -> None:
+        """Записывает новый статус рольставни и помечает тег изменённым."""
+        status_id = self._gate_status_id(gate)
+        self._values[status_id] = status
         self._dirty.add(status_id)
-        await asyncio.sleep(2.0)
-        self._values[status_id] = command  # итоговый статус = код команды
-        self._dirty.add(status_id)
+
+    def _move_gate(self, gate: int, command: int) -> None:
+        """Изменяет состояние одной рольставни по команде cmdGate.
+
+        :param gate:    номер рольставни (1-3)
+        :param command: CMD_GATE_STOP / CMD_GATE_OPEN / CMD_GATE_CLOSE
+        """
+        status = self._get_gate_status(gate)
+
+        # команда ничего не меняет, если рольставня уже в целевом состоянии
+        # или уже движется туда же
+        if command == CMD_GATE_OPEN and status & (BIT_OPENED | BIT_OPENING):
+            return
+        if command == CMD_GATE_CLOSE and status & (BIT_CLOSED | BIT_CLOSING):
+            return
+
+        # новая команда прерывает текущее движение (останов или реверс)
+        task = self._gate_tasks.get(gate)
+        if task is not None and not task.done():
+            task.cancel()
+
+        if command == CMD_GATE_STOP:
+            # стоп: снимаются биты приводов, концевики остаются как есть
+            # (если рольставня между положениями — оба концевика сброшены)
+            self._set_gate_status(gate, status & ~(BIT_CLOSING | BIT_OPENING))
+            return
+
+        moving_bit = BIT_OPENING if command == CMD_GATE_OPEN else BIT_CLOSING
+        final_bit = BIT_OPENED if command == CMD_GATE_OPEN else BIT_CLOSED
+        # начало движения: концевики снимаются, активен бит привода
+        self._set_gate_status(gate, moving_bit)
+        self._gate_tasks[gate] = asyncio.create_task(self._finish_gate(gate, final_bit))
+
+    async def _finish_gate(self, gate: int, final_bit: int) -> None:
+        """Завершает движение рольставни: срабатывает концевик, привод выключается."""
+        await asyncio.sleep(GATE_TRAVEL_TIME)
+        self._set_gate_status(gate, final_bit)
