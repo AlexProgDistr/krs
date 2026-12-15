@@ -11,11 +11,13 @@
 3. {gate:0, cmdGate:2}    -> ворот 1 закрывается (4) и закрыта (1);
                              ворота 2, 3 уже закрыты — движения нет
 4. {gate:2, cmdGate:1} + {gate:2, cmdGate:0} -> останов в движении (статус 0)
-5. {gate:1, cmdMode:1}    -> смена режима: уведомлений быть не должно
-6. {gate:1, foo:1}        -> неверная команда: error попадает в накопительный статус
-7. {getStatus:0}          -> повторный getStatus: error сбрасывается,
+5. {gate:1, cmdMode:1}    -> смена на ручной режим: уведомлений быть не должно (бит 8 уже 0)
+6. {gate:1, cmdMode:0}    -> автоматический режим: бит 8 устанавливается (256 + текущий статус)
+7. {gate:1, cmdMode:1}    -> ручной режим: бит 8 сбрасывается
+8. {gate:1, foo:1}        -> неверная команда: error попадает в накопительный статус
+9. {getStatus:0}          -> повторный getStatus: error сбрасывается,
                              клиент получает чистый снапшот статусов
-8. {gate:1, cmdGate:1}    -> открытие после сброса: пуши статусов без error
+10. {gate:1, cmdGate:1}   -> открытие после сброса: пуши статусов без error
 """
 
 import asyncio
@@ -26,12 +28,13 @@ import websockets
 URL = "ws://127.0.0.1:8000/api/v1/gates"
 
 # Ожидаемые битовые статусы (llm/info.md)
-BIT_CLOSED = 1   # бит 0
-BIT_OPENED = 2   # бит 1
-BIT_CLOSING = 4  # бит 2
-BIT_OPENING = 8  # бит 3
+BIT_CLOSED = 1    # бит 0
+BIT_OPENED = 2    # бит 1
+BIT_CLOSING = 4   # бит 2
+BIT_OPENING = 8   # бит 3
+BIT_AUTO = 256    # бит 8: автоматическое управление
 
-QUIET_SEC = 3.0  # пауза тишины: время движения ворот 2 с + период подписки 0.5 с + запас
+QUIET_SEC = 11.0  # пауза тишины: время движения ворот 10 с + период подписки 0.5 с + запас
 
 
 async def collect_until_quiet(ws: websockets.ClientConnection, quiet: float = QUIET_SEC) -> dict:
@@ -94,8 +97,22 @@ async def main() -> None:
         else:
             print("[OK] уведомлений нет, рольставни не двигались")
 
-        # 6. Неверная команда — копит ошибку в накопительном статусе
-        print("\n6) Неверная команда: {'gate': 1, 'foo': 1}")
+        # 6. Автоматический режим — бит 8 устанавливается в статусе
+        print("\n6) Автоматический режим: {'gate': 1, 'cmdMode': 0}")
+        await ws.send(json.dumps({"gate": 1, "cmdMode": 0}))
+        status = await collect_until_quiet(ws)
+        await check("ворот 1 в автоматическом режиме (бит 8 установлен)", status,
+                    {"gate1": BIT_AUTO | BIT_CLOSED, "gate2": 0, "gate3": BIT_CLOSED})
+
+        # 7. Ручной режим — бит 8 сбрасывается
+        print("\n7) Ручной режим: {'gate': 1, 'cmdMode': 1}")
+        await ws.send(json.dumps({"gate": 1, "cmdMode": 1}))
+        status = await collect_until_quiet(ws)
+        await check("ворот 1 в ручном режиме (бит 8 сброшен)", status,
+                    {"gate1": BIT_CLOSED, "gate2": 0, "gate3": BIT_CLOSED})
+
+        # 8. Неверная команда — копит ошибку в накопительном статусе
+        print("\n8) Неверная команда: {'gate': 1, 'foo': 1}")
         await ws.send(json.dumps({"gate": 1, "foo": 1}))
         msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=QUIET_SEC))
         print(f"  <- {msg}")
@@ -104,9 +121,9 @@ async def main() -> None:
         else:
             print("[FAIL] сообщение об ошибке не пришло")
 
-        # 7. Повторный getStatus — накопленная ошибка сбрасывается,
+        # 9. Повторный getStatus — накопленная ошибка сбрасывается,
         #    клиент получает чистый снапшот статусов
-        print("\n7) Повторный getStatus: {'getStatus': 0} — ошибка должна сброситься")
+        print("\n9) Повторный getStatus: {'getStatus': 0} — ошибка должна сброситься")
         await ws.send(json.dumps({"getStatus": 0}))
         status = await collect_until_quiet(ws)
         await check("снапшот без error (ворота не двигались)", status,
@@ -116,8 +133,8 @@ async def main() -> None:
         else:
             print("[OK] ключ error отсутствует")
 
-        # 8. Корректная команда после сброса — пуши статусов без error
-        print("\n8) Открытие ворот 1 после сброса: {'gate': 1, 'cmdGate': 1}")
+        # 10. Корректная команда после сброса — пуши статусов без error
+        print("\n10) Открытие ворот 1 после сброса: {'gate': 1, 'cmdGate': 1}")
         await ws.send(json.dumps({"gate": 1, "cmdGate": 1}))
         status = await collect_until_quiet(ws)
         await check("ворот 1 открыт, пуши без error", status,
