@@ -10,7 +10,10 @@ from settings import BASE_NODE_ID
 
 async def write_tag_gates(websocket: WebSocket, client: Client, queue: asyncio.Queue, data: dict, logger: Logger) -> None:
     """
-    Запись тегов управления воротами в ПЛК
+    Запись тегов управления воротами в ПЛК.
+    Повторный запрос getStatus не является командой управления: в очередь
+    кладётся маркер ("getStatus", 0), по которому эндпоинт сбрасывает
+    накопленную ошибку и отправляет клиенту снапшот статусов.
     :param websocket: объект websocket соединения
     :param client:    клиент связи OPCUA с ПЛК
     :param queue:     очередь сообщений в websocket
@@ -21,6 +24,12 @@ async def write_tag_gates(websocket: WebSocket, client: Client, queue: asyncio.Q
     try:
         while True:
             msg = await websocket.receive_json()
+
+            # повторный getStatus — не команда управления: маркер для эндпоинта
+            # (сброс накопленной ошибки и отправка снапшота статусов)
+            if "getStatus" in msg:
+                queue.put_nowait(("getStatus", 0))
+                continue
 
             try:
                 if "cmdMode" in msg:
@@ -42,7 +51,10 @@ async def write_tag_gates(websocket: WebSocket, client: Client, queue: asyncio.Q
 
 async def write_tag_light(websocket: WebSocket, client: Client, queue: asyncio.Queue, data: dict, logger: Logger) -> None:
     """
-    Запись тегов управления освещением в ПЛК
+    Запись тегов управления освещением в ПЛК.
+    Повторный запрос getStatus не является командой управления: в очередь
+    кладётся маркер ("getStatus", 0), по которому эндпоинт сбрасывает
+    накопленную ошибку и отправляет клиенту снапшот статусов.
     :param websocket: объект websocket соединения
     :param client:    клиент связи OPCUA с ПЛК
     :param queue:     очередь сообщений в websocket
@@ -53,6 +65,12 @@ async def write_tag_light(websocket: WebSocket, client: Client, queue: asyncio.Q
     try:
         while True:
             msg = await websocket.receive_json()
+
+            # повторный getStatus — не команда управления: маркер для эндпоинта
+            # (сброс накопленной ошибки и отправка снапшота статусов)
+            if "getStatus" in msg:
+                queue.put_nowait(("getStatus", 0))
+                continue
 
             try:
                 if "cmdMode" in msg:

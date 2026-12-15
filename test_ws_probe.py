@@ -12,6 +12,10 @@
                              ворота 2, 3 уже закрыты — движения нет
 4. {gate:2, cmdGate:1} + {gate:2, cmdGate:0} -> останов в движении (статус 0)
 5. {gate:1, cmdMode:1}    -> смена режима: уведомлений быть не должно
+6. {gate:1, foo:1}        -> неверная команда: error попадает в накопительный статус
+7. {getStatus:0}          -> повторный getStatus: error сбрасывается,
+                             клиент получает чистый снапшот статусов
+8. {gate:1, cmdGate:1}    -> открытие после сброса: пуши статусов без error
 """
 
 import asyncio
@@ -89,6 +93,39 @@ async def main() -> None:
             print(f"[FAIL] пришли уведомления при смене режима: {status}")
         else:
             print("[OK] уведомлений нет, рольставни не двигались")
+
+        # 6. Неверная команда — копит ошибку в накопительном статусе
+        print("\n6) Неверная команда: {'gate': 1, 'foo': 1}")
+        await ws.send(json.dumps({"gate": 1, "foo": 1}))
+        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=QUIET_SEC))
+        print(f"  <- {msg}")
+        if "error" in msg:
+            print("[OK] сервер ответил сообщением об ошибке")
+        else:
+            print("[FAIL] сообщение об ошибке не пришло")
+
+        # 7. Повторный getStatus — накопленная ошибка сбрасывается,
+        #    клиент получает чистый снапшот статусов
+        print("\n7) Повторный getStatus: {'getStatus': 0} — ошибка должна сброситься")
+        await ws.send(json.dumps({"getStatus": 0}))
+        status = await collect_until_quiet(ws)
+        await check("снапшот без error (ворота не двигались)", status,
+                    {"gate1": BIT_CLOSED, "gate2": 0, "gate3": BIT_CLOSED})
+        if "error" in status:
+            print(f"[FAIL] ошибка не сброшена: {status}")
+        else:
+            print("[OK] ключ error отсутствует")
+
+        # 8. Корректная команда после сброса — пуши статусов без error
+        print("\n8) Открытие ворот 1 после сброса: {'gate': 1, 'cmdGate': 1}")
+        await ws.send(json.dumps({"gate": 1, "cmdGate": 1}))
+        status = await collect_until_quiet(ws)
+        await check("ворот 1 открыт, пуши без error", status,
+                    {"gate1": BIT_OPENED, "gate2": 0, "gate3": BIT_CLOSED})
+        if "error" in status:
+            print(f"[FAIL] error вернулся: {status}")
+        else:
+            print("[OK] ключ error отсутствует")
 
     print("\nТест завершён")
 
