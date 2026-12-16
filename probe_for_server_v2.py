@@ -16,6 +16,7 @@ from services.logger import Logger
 from utils.write_tag import write_tag_gates, write_tag_light, write_tag_climate
 from settings import URL_PLC, BASE_NODE_ID, PUBLISH_INTERVAL_MS, TAGS_SUBSCRIBE
 from services.mock_light_plc import FakeLightClient
+from services.mock_microclimat import FakeMicroclimatClient
 from services.mock_plc import FakeClient
 
 # Теги подписок на состояния ворот
@@ -122,7 +123,17 @@ async def gates(websocket: WebSocket):
     # логгирование подключения по websocket
     logger.log_info(f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подключен]")
 
-    request = await websocket.receive_json()
+    # первый запрос должен быть валидным JSON: невалидный JSON не должен
+    # ронять соединение с traceback — клиенту отправляется ошибка
+    try:
+        request = await websocket.receive_json()
+    except json.JSONDecodeError as ex:
+        await websocket.send_json({"error": f"Неверный формат JSON: {ex}"})
+        # логгирование невалидного первого сообщения
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [невалидный JSON: {ex}]")
+        await websocket.close()
+        return
 
     if "getStatus" not in request:
         await websocket.send_json({"error": "Отсутвует сообщение {'getStatus': 0}"})
@@ -194,7 +205,17 @@ async def light(websocket: WebSocket):
     # логгирование подключения по websocket
     logger.log_info(f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подключен]")
 
-    request = await websocket.receive_json()
+    # первый запрос должен быть валидным JSON: невалидный JSON не должен
+    # ронять соединение с traceback — клиенту отправляется ошибка
+    try:
+        request = await websocket.receive_json()
+    except json.JSONDecodeError as ex:
+        await websocket.send_json({"error": f"Неверный формат JSON: {ex}"})
+        # логгирование невалидного первого сообщения
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [невалидный JSON: {ex}]")
+        await websocket.close()
+        return
 
     if "getStatus" not in request:
         await websocket.send_json({"error": "Отсутвует сообщение {'getStatus': 0}"})
@@ -254,70 +275,87 @@ async def light(websocket: WebSocket):
         finally:
             receiver_task.cancel()
             await subscription.delete()
-#
-#
-# @app.websocket("/api/v1/conditioning")
-# async def climate(websocket: WebSocket):
-#
-#     await websocket.accept()
-#
-#     # логгирование подключения по websocket
-#     logger.log_info(f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подключен]")
-#
-#     request = await websocket.receive_json()
-#
-#     if "getStatus" not in request:
-#         await websocket.send_json({"error": "Отсутвует сообщение {'getStatus': 0}"})
-#         # логгирование не верной первой команды
-#         logger.log_error(
-#             f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [отсутствует сообщение getStatus: 0]")
-#         await websocket.close()
-#         return
-#     else:
-#         logger.log_info(
-#             f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подписка на состояние микроклимата]")
-#
-#     queue: asyncio.Queue = asyncio.Queue()
-#     statuses: dict = {}
-#
-#     # 2. Подключаемся к ПЛК и подписываемся на теги
-#     async with Client(url=URL_PLC) as client:
-#         nodes = {name: client.get_node(node_id) for name, node_id in TAGS_CLIMATE_SUBSCRIBE.items()}
-#         names_by_nodeid = {node.nodeid: name for name, node in nodes.items()}
-#
-#         handler = ClimateSubsriber(queue, names_by_nodeid)
-#         subscription = await client.create_subscription(period=PUBLISH_INTERVAL_MS, handler=handler)
-#         await subscription.subscribe_data_change(list(nodes.values()))
-#
-#         # 3. Читаем команды клиента websocket (запись тегов)
-#         receiver_task = asyncio.create_task(write_tag_climate(
-#             websocket=websocket,
-#             client=client,
-#             queue=queue,
-#             data=TAGS_CLIMATE_CONTROL,
-#             logger=logger
-#         )
-#         )
-#
-#         # 4. Отправляем изменения клиенту, пока он не отключится
-#         try:
-#             while True:
-#                 get_task = asyncio.create_task(queue.get())
-#                 done, _ = await asyncio.wait(
-#                     {get_task, receiver_task},
-#                     return_when=asyncio.FIRST_COMPLETED,
-#                 )
-#                 if receiver_task in done:
-#                     get_task.cancel()
-#                     break
-#
-#                 name, value = get_task.result()
-#                 statuses[name] = value
-#                 await websocket.send_json(statuses)
-#         finally:
-#             receiver_task.cancel()
-#             await subscription.delete()
-#
+
+
+@app.websocket("/api/v1/conditioning")
+async def climate(websocket: WebSocket):
+
+    await websocket.accept()
+
+    # логгирование подключения по websocket
+    logger.log_info(f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подключен]")
+
+    # первый запрос должен быть валидным JSON: невалидный JSON не должен
+    # ронять соединение с traceback — клиенту отправляется ошибка
+    try:
+        request = await websocket.receive_json()
+    except json.JSONDecodeError as ex:
+        await websocket.send_json({"error": f"Неверный формат JSON: {ex}"})
+        # логгирование невалидного первого сообщения
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [невалидный JSON: {ex}]")
+        await websocket.close()
+        return
+
+    if "getStatus" not in request:
+        await websocket.send_json({"error": "Отсутвует сообщение {'getStatus': 0}"})
+        # логгирование не верной первой команды
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [отсутствует сообщение getStatus: 0]")
+        await websocket.close()
+        return
+    else:
+        logger.log_info(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подписка на состояние микроклимата]")
+
+    queue: asyncio.Queue = asyncio.Queue()
+    statuses: dict = {}
+
+    # 2. Подключаемся к ПЛК и подписываемся на теги
+    # ЗАГЛУШКА: имитация ПЛК (вместо async with Client(url=URL_PLC) as client:)
+    async with FakeMicroclimatClient(url=URL_PLC) as client:
+        nodes = {name: client.get_node(node_id) for name, node_id in TAGS_CLIMATE_SUBSCRIBE.items()}
+        names_by_nodeid = {node.nodeid: name for name, node in nodes.items()}
+
+        handler = ClimateSubsriber(queue, names_by_nodeid)
+        subscription = await client.create_subscription(period=PUBLISH_INTERVAL_MS, handler=handler)
+        await subscription.subscribe_data_change(list(nodes.values()))
+
+        # 3. Читаем команды клиента websocket (запись тегов)
+        receiver_task = asyncio.create_task(write_tag_climate(
+            websocket=websocket,
+            client=client,
+            queue=queue,
+            data=TAGS_CLIMATE_CONTROL,
+            logger=logger
+        )
+        )
+
+        # 4. Отправляем изменения клиенту, пока он не отключится
+        try:
+            while True:
+                get_task = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait(
+                    {get_task, receiver_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if receiver_task in done:
+                    get_task.cancel()
+                    break
+
+                name, value = get_task.result()
+                if name == "getStatus":
+                    # повторный getStatus: сброс накопленной ошибки и отправка
+                    # снапшота текущих состояний
+                    statuses.pop("error", None)
+                    await websocket.send_json(statuses)
+                    continue
+                statuses[name] = value
+                await websocket.send_json(statuses)
+        finally:
+            receiver_task.cancel()
+            await subscription.delete()
+
 #
 # #############################################################################################
 # @app.websocket("/api/v1/krs")

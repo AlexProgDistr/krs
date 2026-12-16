@@ -23,7 +23,13 @@ async def write_tag_gates(websocket: WebSocket, client: Client, queue: asyncio.Q
     """
     try:
         while True:
-            msg = await websocket.receive_json()
+            try:
+                msg = await websocket.receive_json()
+            except json.JSONDecodeError as ex:
+                # невалидный JSON не должен рвать соединение: ошибка уходит
+                # клиенту через общую очередь, приём команд продолжается
+                queue.put_nowait(("error", f"Неверный формат JSON: {ex}"))
+                continue
 
             # повторный getStatus — не команда управления: маркер для эндпоинта
             # (сброс накопленной ошибки и отправка снапшота статусов)
@@ -64,7 +70,13 @@ async def write_tag_light(websocket: WebSocket, client: Client, queue: asyncio.Q
     """
     try:
         while True:
-            msg = await websocket.receive_json()
+            try:
+                msg = await websocket.receive_json()
+            except json.JSONDecodeError as ex:
+                # невалидный JSON не должен рвать соединение: ошибка уходит
+                # клиенту через общую очередь, приём команд продолжается
+                queue.put_nowait(("error", f"Неверный формат JSON: {ex}"))
+                continue
 
             # повторный getStatus — не команда управления: маркер для эндпоинта
             # (сброс накопленной ошибки и отправка снапшота статусов)
@@ -92,7 +104,10 @@ async def write_tag_light(websocket: WebSocket, client: Client, queue: asyncio.Q
 
 async def write_tag_climate(websocket: WebSocket, client: Client, queue: asyncio.Queue, data: dict, logger: Logger) -> None:
     """
-    Запись тегов управления микроклиматом в ПЛК
+    Запись тегов управления микроклиматом в ПЛК.
+    Повторный запрос getStatus не является командой управления: в очередь
+    кладётся маркер ("getStatus", 0), по которому эндпоинт сбрасывает
+    накопленную ошибку и отправляет клиенту снапшот статусов.
     :param websocket: объект websocket соединения
     :param client:    клиент связи OPCUA с ПЛК
     :param queue:     очередь сообщений в websocket
@@ -102,7 +117,19 @@ async def write_tag_climate(websocket: WebSocket, client: Client, queue: asyncio
     """
     try:
         while True:
-            msg = await websocket.receive_json()
+            try:
+                msg = await websocket.receive_json()
+            except json.JSONDecodeError as ex:
+                # невалидный JSON не должен рвать соединение: ошибка уходит
+                # клиенту через общую очередь, приём команд продолжается
+                queue.put_nowait(("error", f"Неверный формат JSON: {ex}"))
+                continue
+
+            # повторный getStatus — не команда управления: маркер для эндпоинта
+            # (сброс накопленной ошибки и отправка снапшота статусов)
+            if "getStatus" in msg:
+                queue.put_nowait(("getStatus", 0))
+                continue
 
             try:
                 if "setTemp" in msg:
@@ -136,8 +163,14 @@ async def write_plc_opcua(nodes_id: list[str], values: list, client: Client, log
         # Упаковка записываемого в значения в требуемый тип в ПЛК
         if isinstance(value, int):
             dv = ua.DataValue(ua.Variant(value, ua.VariantType.Int16))
-        if isinstance(value, float):
+        elif isinstance(value, float):
             dv = ua.DataValue(ua.Variant(value, ua.VariantType.Float))
+        else:
+            # нечисловое значение (например, setTemp строкой) нельзя упаковать
+            # в тип ПЛК — ясная ошибка клиенту вместо падения на распаковке
+            # ("local variable 'dv' referenced before assignment")
+            raise ValueError(
+                f"Неверный тип значения {type(value).__name__}: значение должно быть числом")
 
         nodes.append(node)
         data_values.append(dv)
