@@ -34,7 +34,6 @@ TAGS_CLIMATE_CONTROL = {}
 
 # Зарегистрированные роверы
 ROVERS = {}
-
 logger = Logger()
 
 

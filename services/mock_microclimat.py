@@ -5,23 +5,24 @@ probe_for_server_v2.py (FakeNode и FakeSubscription переиспользую�
 из services/mock_plc.py):
 - FakeMicroclimatClient.get_node() / create_subscription() / write_values()
 
-Поведение имитируется по протоколу микроклимата МХЗ (llm/info_microclimat.md):
+Поведение имитируется по протоколу микроклимата МХЗ (llm/info_microclimat_v2.md,
+раздел «Важно»):
+- температура rTempetature меняется плавно со скоростью TEMP_RATE (0.2 °C/с)
+  в диапазоне TEMP_MIN-TEMP_MAX (12.0-18.0 °C) туда и обратно;
+- статус iStatusMicroclimat: биты 1, 6-14 всегда равны 0; бит 0 (кондиционер)
+  включается, когда temp превышает setTemp на 2 и более градуса, и выключается,
+  когда temp меньше setTemp на 1 и более градуса; биты 2-5 (конвекторы № 1-4)
+  включаются, когда temp меньше setTemp на 2 и более градуса, и выключаются,
+  когда temp больше setTemp на 1 и более градуса; между порогами биты
+  сохраняют предыдущее значение (гистерезис);
 - команда setTemp — целевая температура уставки системы климат-контроля,
   °C (пишется в тег rTemperatureSet и возвращается клиенту в ключе setTemp);
-- статус микроклимата iStatusMicroclimat — битовая маска:
-    биты 0-1  — кондиционер: состояние и бит неисправности;
-    биты 2-5  — конвекторы № 1-4: состояние;
-    биты 6-9  — конвекторы № 1-4: биты неисправности;
-    биты 10-14 — режим управления кондиционером и конвекторами № 1-4
-                 (0 — от контроллера щита МХЗ, 1 — с панели оператора);
-- по info_microclimat.md температура (rTempetature, диапазон 10.0-20.0 °C)
-  и биты 0-14 статуса случайны; заглушка обновляет их фоновым циклом раз в
-  RANDOM_UPDATE_SEC (10 с): новые значения помечаются изменёнными, а подписка
-  уведомляет о них ближайшим периодом PUBLISH_INTERVAL_MS.
+- имитация обновляет теги фоновым циклом раз в SIM_STEP_SEC (1 с): новые
+  значения помечаются изменёнными, а подписка уведомляет о них ближайшим
+  периодом PUBLISH_INTERVAL_MS.
 """
 
 import asyncio
-import random
 from typing import Any
 
 from asyncua import ua
@@ -33,60 +34,130 @@ CLIMATE_STATUS_TAG = "iStatusMicroclimat"
 CLIMATE_TEMP_TAG = "rTempetature"
 CLIMATE_SET_TEMP_TAG = "rTemperatureSet"
 
-# Теги со случайными значениями (llm/info_microclimat.md)
-RANDOM_TAGS = (CLIMATE_STATUS_TAG, CLIMATE_TEMP_TAG)
+# Период шага имитации, с
+SIM_STEP_SEC = 1.0
 
-# Период обновления случайных значений, с
-RANDOM_UPDATE_SEC = 10.0
+# Скорость плавного изменения температуры, °C/с (llm/info_microclimat_v2.md)
+TEMP_RATE = 0.1
 
-# Диапазон случайной температуры в контейнере МХЗ, °C
-TEMP_MIN = 10.0
-TEMP_MAX = 20.0
+# Изменение температуры за один шаг имитации, °C
+TEMP_STEP = round(TEMP_RATE * SIM_STEP_SEC, 10)
 
-# Маска битов 0-14 статуса микроклимата
-STATUS_BITS_MASK = 0b111111111111111
+# Диапазон плавного изменения температуры в контейнере МХЗ, °C
+TEMP_MIN = 12.0
+TEMP_MAX = 18.0
+
+# Стартовая температура, °C
+TEMP_START = 15.0
+
+# Биты статуса микроклимата (llm/info_microclimat_v2.md)
+BIT_AC = 0b00000001          # бит 0: кондиционер (1 — включен)
+BIT_CONVECTORS = 0b00111100   # биты 2-5: конвекторы № 1-4 (1 — включены)
+# биты 1, 6-14 заглушкой всегда формируются равными 0
+
+# Пороги переключения битов — отклонение temp от setTemp, °C
+AC_ON_DELTA = 2.0    # бит 0: 1, когда temp выше уставки на 2 и более градуса
+AC_OFF_DELTA = 1.0   # бит 0: 0, когда temp ниже уставки на 1 и более градуса
+CONV_ON_DELTA = 2.0  # биты 2-5: 1, когда temp ниже уставки на 2 и более градуса
+CONV_OFF_DELTA = 1.0  # биты 2-5: 0, когда temp выше уставки на 1 и более градуса
 
 # Стартовое значение уставки температуры, °C
 SET_TEMP_DEFAULT = 15.0
 
 
 class FakeMicroclimatClient:
-    """Имитация asyncua.Client: хранилище тегов + генерация случайного микроклимата."""
+    """Имитация asyncua.Client: хранилище тегов + модель микроклимата."""
 
     def __init__(self, url: str = "") -> None:
         self.url = url
         self._values: dict[str, Any] = {}  # nodeid -> значение тега
         self._dirty: set[str] = set()  # изменённые с последнего уведомления теги
         self._subscriptions: list[FakeSubscription] = []
-        self._random_task: asyncio.Task | None = None  # фоновое обновление случайных тегов
+        self._sim_task: asyncio.Task | None = None  # фоновый шаг имитации
+        self._temp: float = TEMP_START        # текущая температура, °C
+        self._temp_dir: float = 1.0           # направление: +1 — рост, -1 — спад
 
     # --- контекстный менеджер ---
     async def __aenter__(self) -> "FakeMicroclimatClient":
-        """Имитация успешного подключения к ПЛК; запускает обновление случайных тегов."""
+        """Имитация успешного подключения к ПЛК; запускает цикл имитации."""
         print(f"[Заглушка] имитация подключения к {self.url}")
-        # случайные теги обновляются в фоне раз в RANDOM_UPDATE_SEC
-        self._random_task = asyncio.create_task(self._update_random_loop())
+        # теги обновляются в фоне раз в SIM_STEP_SEC
+        self._sim_task = asyncio.create_task(self._simulate_loop())
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
-        """Имитация отключения: останавливает подписки и обновление случайных тегов."""
-        if self._random_task is not None:
-            self._random_task.cancel()
+        """Имитация отключения: останавливает подписки и цикл имитации."""
+        if self._sim_task is not None:
+            self._sim_task.cancel()
         for sub in self._subscriptions:
             await sub.delete()
 
-    async def _update_random_loop(self) -> None:
-        """Раз в RANDOM_UPDATE_SEC генерирует новые значения случайных тегов.
+    async def _simulate_loop(self) -> None:
+        """Раз в SIM_STEP_SEC делает шаг температуры и пересчитывает статус.
 
-        Обновляет только уже созданные теги (get_node); новые значения
-        помечаются изменёнными — подписка уведомит о них ближайшим периодом.
+        Обновляет только уже созданные теги (get_node); изменённые значения
+        помечаются — подписка уведомит о них ближайшим периодом. Статус
+        помечается только при фактическом изменении, чтобы не слать
+        пустые уведомления.
         """
         while True:
-            await asyncio.sleep(RANDOM_UPDATE_SEC)
+            await asyncio.sleep(SIM_STEP_SEC)
+            self._step_temp()
             for nodeid in self._values:
-                if nodeid.endswith(RANDOM_TAGS):
-                    self._values[nodeid] = self._default(nodeid)
+                if nodeid.endswith(CLIMATE_TEMP_TAG):
+                    self._values[nodeid] = self._temp
                     self._dirty.add(nodeid)
+                elif nodeid.endswith(CLIMATE_STATUS_TAG):
+                    new_status = self._calc_status(int(self._values[nodeid]))
+                    if new_status != self._values[nodeid]:
+                        self._values[nodeid] = new_status
+                        self._dirty.add(nodeid)
+
+    def _step_temp(self) -> None:
+        """Плавное изменение температуры на TEMP_STEP с разворотом у границ.
+
+        Температура движется со скоростью TEMP_RATE °C/с; достигнув границы
+        диапазона TEMP_MIN-TEMP_MAX, меняет направление («туда и обратно»).
+        """
+        self._temp = round(self._temp + TEMP_STEP * self._temp_dir, 1)
+        if self._temp >= TEMP_MAX:
+            self._temp = TEMP_MAX
+            self._temp_dir = -1.0
+        elif self._temp <= TEMP_MIN:
+            self._temp = TEMP_MIN
+            self._temp_dir = 1.0
+
+    def _calc_status(self, prev_status: int) -> int:
+        """Пересчитывает статус микроклимата по temp и setTemp.
+
+        Биты 1, 6-14 всегда равны 0. Бит 0 и биты 2-5 переключаются
+        с гистерезисом: между порогами включения и выключения сохраняют
+        предыдущее значение из prev_status.
+        """
+        set_temp = self._set_temp()
+
+        # бит 0 — кондиционер
+        bit_ac = prev_status & BIT_AC
+        if self._temp - set_temp >= AC_ON_DELTA:
+            bit_ac = BIT_AC
+        elif set_temp - self._temp >= AC_OFF_DELTA:
+            bit_ac = 0
+
+        # биты 2-5 — конвекторы № 1-4 (включаются и выключаются одновременно)
+        convectors = prev_status & BIT_CONVECTORS
+        if set_temp - self._temp >= CONV_ON_DELTA:
+            convectors = BIT_CONVECTORS
+        elif self._temp - set_temp >= CONV_OFF_DELTA:
+            convectors = 0
+
+        return bit_ac | convectors
+
+    def _set_temp(self) -> float:
+        """Текущая уставка температуры (тег rTemperatureSet)."""
+        for nodeid, value in self._values.items():
+            if nodeid.endswith(CLIMATE_SET_TEMP_TAG):
+                return float(value)
+        return SET_TEMP_DEFAULT
 
     # --- API, используемое сервером ---
     def get_node(self, nodeid: str) -> FakeNode:
@@ -108,7 +179,8 @@ class FakeMicroclimatClient:
         Единственная команда протокола — setTemp (см. utils/write_tag.py):
         значение уставки пишется одним тегом rTemperatureSet; тег входит в
         подписку TAGS_CLIMATE_SUBSCRIBE, поэтому новый setTemp уйдёт клиенту
-        следующим уведомлением.
+        следующим уведомлением. Биты статуса пересчитаются от новой уставки
+        ближайшим шагом имитации (раз в SIM_STEP_SEC).
         """
         for node, value in zip(nodes, values):
             value = self._unwrap(value)
@@ -136,14 +208,12 @@ class FakeMicroclimatClient:
     def _default(nodeid: str) -> Any:
         """Стартовое значение тега.
 
-        Для случайных тегов возвращает новое случайное значение (используется
-        и фоновым циклом обновления): температура — из диапазона 10.0-20.0 °C,
-        статус — случайная комбинация битов 0-14.
+        Температура стартует с TEMP_START (15.0 °C), уставка — с
+        SET_TEMP_DEFAULT (15.0 °C); при равенстве temp == setTemp ни один
+        порог гистерезиса не достигнут, поэтому стартовый статус — 0.
         """
         if nodeid.endswith(CLIMATE_TEMP_TAG):
-            return round(random.uniform(TEMP_MIN, TEMP_MAX), 1)
-        if nodeid.endswith(CLIMATE_STATUS_TAG):
-            return random.randint(0, STATUS_BITS_MASK)
+            return TEMP_START
         if nodeid.endswith(CLIMATE_SET_TEMP_TAG):
             return SET_TEMP_DEFAULT
         return 0
