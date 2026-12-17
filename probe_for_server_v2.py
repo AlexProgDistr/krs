@@ -2,15 +2,12 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
-from typing import Union
 
 from asyncua import Client, ua, Node
 from asyncua.common.subscription import DataChangeNotif
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import uvicorn
-from pydantic import TypeAdapter, ValidationError
 
-from models.models import GetStatus, TaskInputPayload, TaskInputPayloadCancel, RoverResponse
 from services.subscribe import GateSubsriber, LightSubsriber, ClimateSubsriber, TagsSubsriber
 from services.logger import Logger
 from utils.write_tag import write_tag_gates, write_tag_light, write_tag_climate
@@ -18,6 +15,7 @@ from settings import URL_PLC, BASE_NODE_ID, PUBLISH_INTERVAL_MS, TAGS_SUBSCRIBE
 from services.mock_light_plc import FakeLightClient
 from services.mock_microclimat import FakeMicroclimatClient
 from services.mock_plc import FakeClient
+from services.mock_rover import FakeRover
 
 # Теги подписок на состояния ворот
 TAGS_GATE_SUBSCRIBE = {}
@@ -32,8 +30,12 @@ TAGS_CLIMATE_SUBSCRIBE = {}
 # Теги команд управления микроклиматом
 TAGS_CLIMATE_CONTROL = {}
 
-# Зарегистрированные роверы
-ROVERS = {}
+# Реестр роверов: ключи — id зарегистрированных роверов (путь
+# /api/v1/rovers/{id_rover}); значения — заглушки FakeRover, создаваемые
+# при первом подключении к зарегистрированному id (состояние переживает
+# переподключения клиента). Подключение к незарегистрированному id
+# отклоняется сообщением REQUEST_ERROR
+ROVERS = {"R001": "R001", "R002": "R002"}
 logger = Logger()
 
 
@@ -379,29 +381,116 @@ async def climate(websocket: WebSocket):
 #         await websocket.send_json(request)
 #
 #
-# #############################################################################################
-# @app.websocket("/api/v1/rovers/{id_rover}")
-# async def rover(websocket: WebSocket, id_rover: str):
-#     global ROVERS
-#     validated_message = {}
-#     await websocket.accept()
-#     try:
-#         while True:
-#             request = await websocket.receive_json()
-#             incoming_request = Union[RoverResponse]
-#             try:
-#                 validated_message = TypeAdapter(incoming_request).validate_python(request)
-#             except ValidationError:
-#                 pass
-#             else:
-#                 ROVERS[validated_message.src] = {"role": validated_message.role, "rtype": validated_message.rtype}
-#                 print(validated_message)
-#                 print(ROVERS)
-#     except WebSocketDisconnect:
-#         del ROVERS[validated_message.src]
-#         print(ROVERS)
+@app.websocket("/api/v1/rovers/{id_rover}")
+async def rover(websocket: WebSocket, id_rover: str):
+    await websocket.accept()
+
+    # логгирование подключения по websocket
+    logger.log_info(f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подключен]")
+
+    # проверка регистрации при коннекте: соединение обслуживается, только
+    # если ровер с таким id есть в реестре ROVERS
+    global ROVERS
+    if id_rover not in ROVERS:
+        await websocket.send_json({"REQUEST_ERROR": "Нет зарегистрированного ровера"})
+        # логгирование подключения к незарегистрированному роверу
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [нет зарегистрированного ровера {id_rover}]")
+        await websocket.close()
+        return
+
+    # первый запрос должен быть валидным JSON: невалидный JSON не должен
+    # ронять соединение с traceback — клиенту отправляется ошибка
+    try:
+        request = await websocket.receive_json()
+    except json.JSONDecodeError as ex:
+        await websocket.send_json({"error": f"Неверный формат JSON: {ex}"})
+        # логгирование невалидного первого сообщения
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [невалидный JSON: {ex}]")
+        await websocket.close()
+        return
+
+    if "getStatus" not in request:
+        await websocket.send_json({"error": "Отсутвует сообщение {'getStatus': 0}"})
+        # логгирование не верной первой команды
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [отсутствует сообщение getStatus: 0]")
+        await websocket.close()
+        return
+
+    # ЗАГЛУШКА: для зарегистрированного ровера при первом подключении
+    # создаётся заглушка состояния (плейсхолдер-значение реестра
+    # заменяется на FakeRover); состояние переживает переподключения
+    rover_mock = ROVERS[id_rover]
+    if not isinstance(rover_mock, FakeRover):
+        rover_mock = FakeRover(rover_id=id_rover)
+        ROVERS[id_rover] = rover_mock
+
+    logger.log_info(
+        f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подписка на состояние ровера {id_rover}]")
+
+    # первое сообщение — getStatus: сразу отвечаем снапшотом статуса
+    await websocket.send_json(rover_mock.status())
+
+    # очередь пушей: заглушка кладёт сюда снапшот при изменении любого
+    # поля ровера; сюда же приёмник кладёт маркер getStatus и ошибки
+    push_queue: asyncio.Queue = rover_mock.subscribe()
+
+    # приём команд по протоколу ровера (llm/info_rover.md): pause/continue
+    # меняют состояние заглушки (пуш уйдёт из заглушки в общую очередь),
+    # getStatus и ошибки обрабатывает главный цикл эндпоинта
+    async def rover_receiver() -> None:
+        """Фоновый приём команд клиента ровера."""
+        try:
+            while True:
+                try:
+                    msg = await websocket.receive_json()
+                except json.JSONDecodeError as ex:
+                    # невалидный JSON не должен рвать соединение: ошибка
+                    # уходит клиенту через общую очередь
+                    push_queue.put_nowait(("error", f"Неверный формат JSON: {ex}"))
+                    continue
+
+                if "getStatus" in msg:
+                    push_queue.put_nowait(("getStatus", 0))
+                elif "pause" in msg:
+                    rover_mock.pause()
+                elif "continue" in msg:
+                    rover_mock.resume()
+                else:
+                    push_queue.put_nowait(("error", "Неверная команда"))
+        except WebSocketDisconnect:
+            pass
+
+    receiver_task = asyncio.create_task(rover_receiver())
+
+    # отправляем клиенту пуши изменений статуса, пока он не отключится
+    try:
+        while True:
+            get_task = asyncio.create_task(push_queue.get())
+            done, _ = await asyncio.wait(
+                {get_task, receiver_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if receiver_task in done:
+                get_task.cancel()
+                break
+
+            item = get_task.result()
+            if isinstance(item, tuple) and item[0] == "getStatus":
+                # повторный getStatus: свежий снапшот статуса
+                await websocket.send_json(rover_mock.status())
+            elif isinstance(item, tuple) and item[0] == "error":
+                await websocket.send_json({"error": item[1]})
+            else:
+                # снапшот статуса: одно из полей ровера изменилось
+                await websocket.send_json(item)
+    finally:
+        receiver_task.cancel()
+        rover_mock.unsubscribe(push_queue)
 
 
 if __name__ == '__main__':
-    # uvicorn.run("probe_for_server_v2:app", host="127.0.0.1", port=8000, reload=True)
-    uvicorn.run("probe_for_server_v2:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("probe_for_server_v2:app", host="127.0.0.1", port=8000, reload=True)
+    # uvicorn.run("probe_for_server_v2:app", host="0.0.0.0", port=8000, reload=True)
