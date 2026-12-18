@@ -16,6 +16,7 @@ from services.mock_light_plc import FakeLightClient
 from services.mock_microclimat import FakeMicroclimatClient
 from services.mock_plc import FakeClient
 from services.mock_rover import FakeRover
+from services.mock_krs import FakeKrsClient
 
 # Теги подписок на состояния ворот
 TAGS_GATE_SUBSCRIBE = {}
@@ -36,6 +37,9 @@ TAGS_CLIMATE_CONTROL = {}
 # переподключения клиента). Подключение к незарегистрированному id
 # отклоняется сообщением REQUEST_ERROR
 ROVERS = {"R001": "R001", "R002": "R002"}
+# ЗАГЛУШКА: объект КРС для /api/v1/krs создаётся при первом подключении
+# клиента (состояние задач и роверов переживает переподключения)
+KRS_MOCK: FakeKrsClient | None = None
 logger = Logger()
 
 
@@ -359,28 +363,106 @@ async def climate(websocket: WebSocket):
 
 #
 # #############################################################################################
-# @app.websocket("/api/v1/krs")
-# async def krs(websocket: WebSocket):
-#     await websocket.accept()
-#     # логгирование подключения по websocket
-#     logger.log_info(f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подключен]")
-#     request = await websocket.receive_json()
-#
-#     incoming_request = Union[TaskInputPayload, TaskInputPayloadCancel]
-#
-#     print(request)
-#
-#     validated_message = TypeAdapter(incoming_request).validate_python(request)
-#     if isinstance(validated_message, TaskInputPayload):
-#         print("TaskInputPayload")
-#         print(validated_message)
-#         await websocket.send_json(request)
-#     if isinstance(validated_message, TaskInputPayloadCancel):
-#         print("TaskInputPayloadCancel")
-#         print(validated_message)
-#         await websocket.send_json(request)
-#
-#
+@app.websocket("/api/v1/krs")
+async def krs(websocket: WebSocket):
+    """Эндпоинт задач КРС: подписка на статус, постановка задачи командой setTask."""
+    global KRS_MOCK
+    await websocket.accept()
+
+    # логгирование подключения по websocket
+    logger.log_info(f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подключен]")
+
+    # первый запрос должен быть валидным JSON: невалидный JSON не должен
+    # ронять соединение с traceback — клиенту отправляется ошибка
+    try:
+        request = await websocket.receive_json()
+    except json.JSONDecodeError as ex:
+        await websocket.send_json({"error": f"Неверный формат JSON: {ex}"})
+        # логгирование невалидного первого сообщения
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [невалидный JSON: {ex}]")
+        await websocket.close()
+        return
+
+    if "getStatus" not in request:
+        await websocket.send_json({"error": "Отсутвует сообщение {'getStatus': 0}"})
+        # логгирование не верной первой команды
+        logger.log_error(
+            f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [отсутствует сообщение getStatus: 0]")
+        await websocket.close()
+        return
+
+    # ЗАГЛУШКА: объект КРС (задача 1 «Приём груза в АСС», роверы R001/R002)
+    # создаётся при первом подключении и переживает переподключения клиента
+    if KRS_MOCK is None:
+        KRS_MOCK = FakeKrsClient()
+    krs_mock = KRS_MOCK
+
+    logger.log_info(
+        f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подписка на состояние КРС]")
+
+    # первое сообщение — getStatus: сразу отвечаем снапшотом статуса
+    await websocket.send_json(krs_mock.status())
+
+    # очередь пушей: заглушка кладёт сюда снапшот при изменении любого поля
+    # задач или роверов; сюда же приёмник кладёт маркер getStatus и ошибки
+    push_queue: asyncio.Queue = krs_mock.subscribe()
+
+    # приём команд по протоколу КРС (llm/info_krs.md): setTask ставит задачу
+    # (изменения уйдут из заглушки в общую очередь), getStatus и ошибки
+    # обрабатывает главный цикл эндпоинта
+    async def krs_receiver() -> None:
+        """Фоновый приём команд клиента КРС."""
+        try:
+            while True:
+                try:
+                    msg = await websocket.receive_json()
+                except json.JSONDecodeError as ex:
+                    # невалидный JSON не должен рвать соединение: ошибка
+                    # уходит клиенту через общую очередь
+                    push_queue.put_nowait(("error", f"Неверный формат JSON: {ex}"))
+                    continue
+
+                if "getStatus" in msg:
+                    push_queue.put_nowait(("getStatus", 0))
+                elif "setTask" in msg:
+                    try:
+                        krs_mock.start_task(msg["setTask"])
+                    except ValueError as ex:
+                        push_queue.put_nowait(("error", str(ex)))
+                else:
+                    push_queue.put_nowait(("error", "Неверная команда"))
+        except WebSocketDisconnect:
+            pass
+
+    receiver_task = asyncio.create_task(krs_receiver())
+
+    # отправляем клиенту пуши изменений статуса, пока он не отключится
+    try:
+        while True:
+            get_task = asyncio.create_task(push_queue.get())
+            done, _ = await asyncio.wait(
+                {get_task, receiver_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if receiver_task in done:
+                get_task.cancel()
+                break
+
+            item = get_task.result()
+            if isinstance(item, tuple) and item[0] == "getStatus":
+                # повторный getStatus: свежий снапшот статуса
+                await websocket.send_json(krs_mock.status())
+            elif isinstance(item, tuple) and item[0] == "error":
+                await websocket.send_json({"error": item[1]})
+            else:
+                # снапшот статуса: одно из полей задач/роверов изменилось
+                await websocket.send_json(item)
+    finally:
+        receiver_task.cancel()
+        krs_mock.unsubscribe(push_queue)
+
+
 @app.websocket("/api/v1/rovers/{id_rover}")
 async def rover(websocket: WebSocket, id_rover: str):
     await websocket.accept()
