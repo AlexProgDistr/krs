@@ -12,7 +12,9 @@
 норме (шаги 0,1,2,3,4,6,7,10,11,12,13,14, ошибка после шага 10). Шаги
 проходят с интервалом STEP_INTERVAL_SEC (12 с), taskAlarms и faults всегда
 пусты. Заряд батареи R001 — 100% в начале задачи и -1% каждые
-CHARGE_INTERVAL_SEC (20 с) до её окончания.
+CHARGE_INTERVAL_SEC (20 с) до её окончания. После финального шага 14
+(и при снятии командой finish) заглушка автоматически рассылает
+подписчикам снапшот с "tasks": [] — как при команде getStatus.
 
 ВНИМАНИЕ: тест меняет глобальное состояние заглушки (KRS_MOCK переживает
 переподключения): сценарии 7-14 выполняют задачи, и к концу теста заряд
@@ -34,7 +36,8 @@ CHARGE_INTERVAL_SEC (20 с) до её окончания.
                           на шагах 3,4,6,8; повторный setTask -> «Задача
                           уже выполняется»; заряд 100 -> 95 (тики по 20 с);
                           R002 не меняется; инварианты во всех сообщениях
-8. тишина после финала -> за 25 с нет пушей: заряд и статус зафиксированы
+8. после финала         -> автоматически приходит снапшот tasks [] (заряд
+                          зафиксирован), затем 25 с тишины без пушей
 9. переподключение     -> новое соединение: getStatus после завершения
                           задачи возвращает tasks [], заряд прежний
                           (состояние KRS_MOCK переживает переподключения)
@@ -325,12 +328,15 @@ def check_task_state(desc: str, msg: dict, step: int, busy: bool,
 
 
 async def run_task_cycle(ws: websockets.ClientConnection, task_id: str) -> list[dict]:
-    """Ставит задачу варианта task_id и собирает все сообщения до финала.
+    """Ставит задачу варианта task_id и собирает все сообщения цикла.
+
+    Последнее сообщение — автоматический снапшот tasks [], который заглушка
+    рассылает сразу за финальным шагом (как при команде getStatus).
 
     :param ws:      открытое websocket-соединение
     :param task_id: task_id постановки — вариант сценария задачи 1
-    :return:        сообщения цикла (снапшоты шагов, тики заряда и ошибка
-                    варианта) в порядке поступления
+    :return:        сообщения цикла (снапшоты шагов, тики заряда, ошибка
+                    варианта и хвостовой снапшот tasks []) по порядку
     """
     await ws.send(json.dumps({"setTask": dict(TASK_PAYLOAD, task_id=task_id)}))
     msgs: list[dict] = []
@@ -339,6 +345,9 @@ async def run_task_cycle(ws: websockets.ClientConnection, task_id: str) -> list[
         msgs.append(msg)
         tp = None if "error" in msg else task_progress(msg)
         if tp is not None and tp.get("currentStep") == FINAL_STEP:
+            # сразу за финальным шагом заглушка автоматически присылает
+            # снапшот tasks [] (как при getStatus) — забираем его в цикл
+            msgs.append(await recv_snapshot(ws, 5))
             return msgs
 
 
@@ -349,11 +358,12 @@ def check_variant_cycle(desc: str, task_id: str, msgs: list[dict]) -> None:
     navigation/lift/loaded и stepDesc на каждом шаге; weightedLoad (для
     варианта 2 всегда null, для 3 — в допуске 0-150, но != cargoWeight);
     ровер busy до финального шага и idle на нём; ровно одно сообщение error
-    сразу после шага ошибки варианта; заряд — 100% в начале, без роста.
+    сразу после шага ошибки варианта; заряд — 100% в начале, без роста;
+    хвостовое сообщение — автоматический снапшот tasks [] с ровером idle.
 
     :param desc:    описание проверки
     :param task_id: task_id постановки — проверяемый вариант
-    :param msgs:    все сообщения цикла (снапшоты и ошибки) по порядку
+    :param msgs:    все сообщения цикла, включая хвостовой снапшот tasks []
     """
     problems: list[str] = []
     sequence = VARIANT_SEQUENCE[task_id]
@@ -361,7 +371,8 @@ def check_variant_cycle(desc: str, task_id: str, msgs: list[dict]) -> None:
     steps: list[int] = []
     error_idx: list[int] = []
     charges: list[int] = []
-    for idx, msg in enumerate(msgs):
+    # основной цикл — все сообщения, кроме хвостового снапшота tasks []
+    for idx, msg in enumerate(msgs[:-1]):
         if "error" in msg:
             error_idx.append(idx)
             continue
@@ -428,6 +439,20 @@ def check_variant_cycle(desc: str, task_id: str, msgs: list[dict]) -> None:
             problems.append(f"error пришёл не после шага {error_step}, а после шага {prev_step}")
         if error_sub.lower() not in msgs[error_idx[0]]["error"].lower():
             problems.append(f"текст ошибки: {msgs[error_idx[0]]['error']!r}")
+    # хвостовое сообщение: сразу за финальным шагом заглушка автоматически
+    # рассылает снапшот как при getStatus — tasks [], ровер idle
+    tail = msgs[-1]
+    if tail.get("tasks") != []:
+        problems.append(f"хвостовое сообщение не снапшот tasks []: {tail}")
+    else:
+        try:
+            tail_status = rover_status(tail, ROVER_TASK)
+        except KeyError as ex:
+            problems.append(str(ex))
+        else:
+            if (tail_status.get("state") != "idle" or tail_status.get("task_id") is not None
+                    or tail_status.get("taskNum") != 0):
+                problems.append(f"ровер в хвостовом снапшоте не сброшен: {tail_status}")
     if charges and charges[0] != CHARGE_FULL:
         problems.append(f"заряд в начале задачи {charges[0]} (ожидался {CHARGE_FULL})")
     check(desc, not problems, problems if problems else "цикл варианта соответствует протоколу")
@@ -546,11 +571,16 @@ async def main() -> None:
         check("заряд к финалу задачи 93-95 (5 тиков по 20 с за 108 с)",
               93 <= final_charge <= 95, final_charge)
 
-        # 8. Тишина после финала: заряд и статус больше не меняются
-        print(f"\n8) Тишина после финала: {QUIET_SEC:.0f} с без пушей "
-              f"(заряд {final_charge} зафиксирован)")
+        # 8. После финала: автоматический снапшот tasks [], затем тишина
+        print(f"\n8) После финала: автоматический снапшот tasks [] "
+              f"и {QUIET_SEC:.0f} с тишины (заряд {final_charge} зафиксирован)")
+        msg = await recv_snapshot(ws, 5)
+        status = rover_status(msg, ROVER_TASK)
+        check("сразу после финала автоматически пришёл снапшот tasks []",
+              msg.get("tasks") == [] and status.get("state") == "idle"
+              and status.get("charge") == final_charge, msg)
         quiet_msgs = await collect_for(ws, QUIET_SEC)
-        check("после финала нет пушей (заряд не уменьшается)",
+        check("после автоматического снапшота нет пушей (заряд не уменьшается)",
               quiet_msgs == [], quiet_msgs)
 
     # 9. Переподключение: состояние KRS_MOCK переживает переподключения

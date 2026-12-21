@@ -1,7 +1,7 @@
 """Заглушка КРС — имитация контроллера задач приёма груза (llm/info_krs.md).
 
-Класс FakeKrsClient хранит состояние задач КРС и роверов и обрабатывает
-команды протокола:
+Класс FakeKrsClient хранит состояние задач КРС (статус роверов — в их
+заглушках, services/mock_rover.py) и обрабатывает команды протокола:
 - getStatus — снапшот: список задач (taskInput + taskProgress) и роверы;
 - setTask — постановка задачи 1 «Приём груза в АСС»;
 - finish — флаг в taskInputPayload команды setTask: снятие выполняемой
@@ -24,9 +24,18 @@
 Аварии задачи (taskAlarms) и роверов (faults) не имитируются: ошибки
 вариантов выдаются только сообщением error в сокет.
 
+Статус роверов хранится в их заглушках (services/mock_rover.py): заглушка
+КРС — единственный инициатор задачных полей ровера (navigation, lift,
+loaded, state, task_id, taskNum, charge) — при каждом событии задачи она
+записывает значения в объекты роверов, поэтому эндпоинты /api/v1/krs и
+/api/v1/rovers/{id_rover} видят одинаковое состояние. Команда pause ровера,
+исполняющего задачу, замораживает прогресс шагов и расход заряда
+(отсчёт интервалов стоит), continue возобновляет с места остановки.
+
 Завершённая (шаг 14) и снятая (команда finish) задача удаляется из
-списка: клиенту уходит пуш финального шага, после чего ответ getStatus
-содержит "tasks": [].
+списка, и подписчикам автоматически рассылается снапшот как при команде
+getStatus: сразу за пушем финального шага приходит снапшот с
+"tasks": [].
 
 Во время выполнения задачи заряд батареи ровера R001 уменьшается на 1%
 каждые CHARGE_INTERVAL_SEC; в начале задачи заряд всегда 100%.
@@ -38,6 +47,8 @@
 """
 
 import asyncio
+
+from services.mock_rover import FakeRover
 
 # Интервал перехода по шагам задачи, с
 STEP_INTERVAL_SEC = 12.0
@@ -85,9 +96,11 @@ VARIANT_DEFAULT: dict = KRS_VARIANTS["01"]
 # (0-150 кг), но отличается от заявленного (90% заявленного)
 WEIGHT_DIFF_FACTOR = 0.9
 
-# Ровер, исполняющий задачу, и все роверы в ответе getStatus
+# Ровер, исполняющий задачу
 ROVER_TASK = "R001"
-ROVERS_ALL: tuple[str, ...] = ("R001", "R002")
+
+# Период опроса флага паузы (freeze) в циклах ожидания, с
+FREEZE_POLL_SEC = 0.2
 
 # navigation ровера: 7 — в АСС, 32 — на ПВХ, 38 — движение ПВХ -> АСС,
 # 33 — движение АСС -> ПВХ (llm/info_krs.md)
@@ -153,16 +166,25 @@ STEP_ROVER: dict[int, tuple[int, int, int]] = {
 class FakeKrsClient:
     """Имитация КРС: задача 1 «Приём груза в АСС», роверы R001/R002, пуши изменений."""
 
-    def __init__(self) -> None:
+    def __init__(self, rovers: dict[str, FakeRover]) -> None:
+        """
+        :param rovers: заглушки роверов (services/mock_rover.py) — единое
+                       хранилище статуса для эндпоинтов /api/v1/krs и
+                       /api/v1/rovers/{id_rover}; заглушка КРС регистрируется
+                       у них контроллером (инициатором задачных полей)
+        """
         self.task_input: dict | None = None        # taskInputPayload поставленной задачи
         self.variant: dict = VARIANT_DEFAULT       # параметры варианта задачи (по task_id)
         self.current_step: int | None = None       # текущий шаг задачи
         self.weighted_load: float | None = None   # результат взвешивания на весах
         self.finished: bool = True                # задача не выполняется
-        self.charge: dict[str, int] = {rover_id: CHARGE_FULL for rover_id in ROVERS_ALL}
+        self._rovers: dict[str, FakeRover] = rovers  # заглушки роверов (единое состояние)
+        self._frozen: bool = False                 # пауза ровера: шаги и заряд заморожены
         self._queues: list[asyncio.Queue] = []    # очереди пушей соединений
         self._steps_task: asyncio.Task | None = None  # фоновая задача перехода по шагам
         self._charge_task: asyncio.Task | None = None  # фоновая задача уменьшения заряда
+        for rover in rovers.values():
+            rover.set_controller(self)
 
     # --- подписки на изменения статуса ---
     def subscribe(self) -> asyncio.Queue:
@@ -203,8 +225,8 @@ class FakeKrsClient:
         return {
             "tasks": [self._task_progress()] if self.task_input is not None else [],
             "rovers": [
-                {"id": rover_id, "robotStatus": self._rover_status(rover_id)}
-                for rover_id in ROVERS_ALL
+                {"id": rover_id, "robotStatus": rover.status()}
+                for rover_id, rover in self._rovers.items()
             ],
         }
 
@@ -225,24 +247,28 @@ class FakeKrsClient:
             task_progress["lift"] = lift
         return {"taskInput": dict(self.task_input), "taskProgress": task_progress}
 
-    def _rover_status(self, rover_id: str) -> dict:
-        """robotStatus ровера (llm/info_krs.md): аварии не имитируются."""
-        busy = rover_id == ROVER_TASK and not self.finished
-        if rover_id == ROVER_TASK and self.current_step is not None:
+    def _sync_rover(self) -> None:
+        """Синхронизирует статус ровера, исполняющего задачу, с её состоянием.
+
+        navigation/lift/loaded вычисляются по текущему шагу (задачи нет —
+        значения по умолчанию: ровер в АСС, рохля опущена, пустой);
+        state/task_id/taskNum — по признаку выполнения задачи. Вызывается
+        при постановке задачи, переходе шага, завершении и снятии перед
+        рассылкой снапшотов: ровер сам пушит изменение своим подписчикам,
+        снапшот КРС читает тот же объект (единое состояние роверов).
+        """
+        rover = self._rovers[ROVER_TASK]
+        if self.current_step is not None:
             navigation, lift, loaded = STEP_ROVER[self.current_step]
         else:
             navigation, lift, loaded = NAV_ASS, LIFT_DOWN, LOADED_EMPTY
-        return {
-            "charge": self.charge[rover_id],
-            "ready": True,
-            "faults": [],
-            "navigation": navigation,
-            "loaded": loaded,
-            "lift": lift,
-            "state": "busy" if busy else "idle",
-            "task_id": self.task_input["task_id"] if busy else None,
-            "taskNum": self.task_input["taskNum"] if busy else 0,
-        }
+        busy = not self.finished
+        rover.apply_task(
+            task_id=self.task_input["task_id"] if busy else None,
+            task_num=self.task_input["taskNum"] if busy else 0,
+            state="busy" if busy else "idle",
+            navigation=navigation, lift=lift, loaded=loaded,
+        )
 
     # --- команда setTask (llm/info_krs.md) ---
     def start_task(self, payload: dict) -> None:
@@ -279,8 +305,10 @@ class FakeKrsClient:
         self.current_step = self.variant["sequence"][0]
         self.weighted_load = None
         self.finished = False
+        self._frozen = False
         # в начале выполнения задачи заряд ровера всегда 100%
-        self.charge[ROVER_TASK] = CHARGE_FULL
+        self._rovers[ROVER_TASK].apply_charge(CHARGE_FULL)
+        self._sync_rover()
         self._notify()
         self._steps_task = asyncio.create_task(self._run_steps())
         self._charge_task = asyncio.create_task(self._run_charge())
@@ -301,9 +329,10 @@ class FakeKrsClient:
         Отменяет фоновые циклы перехода по шагам и уменьшения заряда и
         сбрасывает состояние задачи (taskInput, текущий шаг, результат
         взвешивания), поэтому ответ на следующий getStatus содержит
-        пустой массив tasks, а ровер переходит в idle. Снятие при
-        отсутствии выполняемой задачи — молчаливый no-op: команда
-        остановки никогда не выдаёт аварийного сообщения.
+        пустой массив tasks, а ровер переходит в idle. Подписчикам
+        автоматически рассылается снапшот как при команде getStatus.
+        Снятие при отсутствии выполняемой задачи — молчаливый no-op:
+        команда остановки никогда не выдаёт аварийного сообщения.
         """
         if self.finished:
             return
@@ -312,8 +341,10 @@ class FakeKrsClient:
                 task.cancel()
         self._steps_task = None
         self._charge_task = None
+        self._frozen = False
         self._clear_task()
         self.finished = True
+        self._sync_rover()
         self._notify()
 
     @staticmethod
@@ -347,10 +378,14 @@ class FakeKrsClient:
 
     # --- фоновые циклы задачи ---
     async def _run_steps(self) -> None:
-        """Переход по шагам последовательности варианта задачи с интервалом STEP_INTERVAL_SEC."""
+        """Переход по шагам последовательности варианта с интервалом STEP_INTERVAL_SEC.
+
+        В паузе (freeze — команда pause ровера) отсчёт интервала стоит:
+        после снятия паузы переход продолжается с места остановки.
+        """
         try:
             for step in self.variant["sequence"][1:]:
-                await asyncio.sleep(STEP_INTERVAL_SEC)
+                await self._wait_run(STEP_INTERVAL_SEC)
                 self._apply_step(step)
         except asyncio.CancelledError:
             pass
@@ -364,9 +399,11 @@ class FakeKrsClient:
         (WEIGHT_DIFF_FACTOR от заявленного, в допустимых пределах). Вариант
         2 не проходит взвешивание — weightedLoad остаётся null. Финальный
         шаг помечает задачу оконченной; после пуша финального снапшота
-        задача удаляется из списка — следующий getStatus возвращает
-        "tasks": []. На шаге ошибки варианта вслед за снапшотом в сокет
-        выдаётся сообщение error. Изменения рассылаются подписчикам.
+        задача удаляется из списка и подписчикам автоматически рассылается
+        снапшот как при команде getStatus ("tasks": []) — то же, что при
+        ручном снятии (stop_task). На шаге ошибки варианта вслед за
+        снапшотом в сокет выдаётся сообщение error. Изменения рассылаются
+        подписчикам.
         """
         self.current_step = step
         if step == WEIGHT_STEP:
@@ -375,28 +412,79 @@ class FakeKrsClient:
             else:
                 self.weighted_load = self.task_input["cargoWeight"]
         self.finished = step == FINAL_STEP
+        self._sync_rover()
         self._notify()
         # выдача сообщения об ошибке варианта в сокет на шаге ошибки
         if self.variant["error_step"] == step:
             self._notify_error(self.variant["error_text"])
-        # после пуша финального шага задача удаляется из списка:
-        # следующий getStatus возвращает "tasks": []
+        # после пуша финального шага задача удаляется из списка и
+        # подписчикам автоматически рассылается снапшот как при команде
+        # getStatus ("tasks": []) — то же, что при ручном снятии (stop_task)
         if self.finished:
             self._clear_task()
+            self._notify()
 
     async def _run_charge(self) -> None:
         """Уменьшает заряд батареи ровера R001 на 1% каждые CHARGE_INTERVAL_SEC.
 
         Заряд уменьшается только до окончания выполнения задачи
-        (финального шага 14); у не задействованного ровера R002 заряд
-        не меняется. Каждое изменение рассылается подписчикам.
+        (финального шага 14) и не тикает в паузе (freeze — команда pause
+        ровера). Каждое изменение рассылается подписчикам КРС и ровера.
         """
         try:
             while not self.finished:
-                await asyncio.sleep(CHARGE_INTERVAL_SEC)
+                await self._wait_run(CHARGE_INTERVAL_SEC)
                 if self.finished:
                     break
-                self.charge[ROVER_TASK] -= 1
+                rover = self._rovers[ROVER_TASK]
+                rover.apply_charge(rover.charge - 1)
                 self._notify()
         except asyncio.CancelledError:
             pass
+
+    # --- пауза задачи (команда pause ровера) ---
+    def freeze(self, rover_id: str) -> None:
+        """Пауза выполнения задачи (команда pause ровера).
+
+        Прогресс шагов и расход заряда замораживаются: отсчёт интервалов
+        стоит, пока ровер не снят с паузы командой continue (состояние
+        задачи и текущий шаг не меняются). Действует только для ровера,
+        исполняющего задачу, и только пока задача выполняется. Изменение
+        рассылается подписчикам КРС (ready/faults ровера уже обновлены
+        заглушкой ровера).
+
+        :param rover_id: id ровера, приславшего команду pause
+        """
+        if self._frozen or rover_id != ROVER_TASK or self.finished:
+            return
+        self._frozen = True
+        self._notify()
+
+    def unfreeze(self, rover_id: str) -> None:
+        """Снятие паузы выполнения задачи (команда continue ровера).
+
+        Отсчёт интервалов шагов и заряда возобновляется с места остановки.
+
+        :param rover_id: id ровера, приславшего команду continue
+        """
+        if not self._frozen or rover_id != ROVER_TASK:
+            return
+        self._frozen = False
+        self._notify()
+
+    async def _wait_run(self, seconds: float) -> None:
+        """Выжидает интервал с учётом паузы (freeze).
+
+        Время, проведённое в паузе, в отсчёт интервала не засчитывается:
+        после снятия паузы интервал продолжается с места остановки.
+
+        :param seconds: длительность интервала, с
+        """
+        waited = 0.0
+        while waited < seconds:
+            if self._frozen:
+                await asyncio.sleep(FREEZE_POLL_SEC)
+                continue
+            chunk = min(FREEZE_POLL_SEC, seconds - waited)
+            await asyncio.sleep(chunk)
+            waited += chunk

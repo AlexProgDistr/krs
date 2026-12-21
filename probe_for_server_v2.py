@@ -33,12 +33,13 @@ TAGS_CLIMATE_CONTROL = {}
 
 # Реестр роверов: ключи — id зарегистрированных роверов (путь
 # /api/v1/rovers/{id_rover}); значения — заглушки FakeRover, создаваемые
-# при первом подключении к зарегистрированному id (состояние переживает
-# переподключения клиента). Подключение к незарегистрированному id
-# отклоняется сообщением REQUEST_ERROR
+# при старте приложения (lifespan), — состояние переживает переподключения
+# клиента. Те же объекты получает заглушка КРС: статус роверов един для
+# эндпоинтов /api/v1/krs и /api/v1/rovers/{id_rover}. Подключение к
+# незарегистрированному id отклоняется сообщением REQUEST_ERROR
 ROVERS = {"R001": "R001", "R002": "R002"}
-# ЗАГЛУШКА: объект КРС для /api/v1/krs создаётся при первом подключении
-# клиента (состояние задач и роверов переживает переподключения)
+# ЗАГЛУШКА: объект КРС для /api/v1/krs создаётся при старте приложения
+# (lifespan) и переживает переподключения клиента
 KRS_MOCK: FakeKrsClient | None = None
 logger = Logger()
 
@@ -83,6 +84,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     with open("./json/microclimat.json", "r", encoding="utf-8") as file:
         data = json.load(file)
     TAGS_CLIMATE_CONTROL = data
+
+    # ЗАГЛУШКИ: роверы и КРС создаются при старте. Реестр ROVERS получает
+    # объекты FakeRover (плейсхолдеры-значения заменяются), заглушка КРС
+    # получает те же объекты: задачные поля статуса роверов (navigation,
+    # lift, loaded, state, task_id, taskNum, charge) пишет только заглушка
+    # КРС, поэтому эндпоинты /api/v1/krs и /api/v1/rovers/{id_rover} видят
+    # одинаковое состояние роверов
+    global ROVERS, KRS_MOCK
+    ROVERS = {rover_id: FakeRover(rover_id) for rover_id in ROVERS}
+    KRS_MOCK = FakeKrsClient(rovers=ROVERS)
 
     # Подписка на теги которые мониторятся
     queue: asyncio.Queue = asyncio.Queue()
@@ -366,7 +377,6 @@ async def climate(websocket: WebSocket):
 @app.websocket("/api/v1/krs")
 async def krs(websocket: WebSocket):
     """Эндпоинт задач КРС: подписка на статус, постановка задачи командой setTask."""
-    global KRS_MOCK
     await websocket.accept()
 
     # логгирование подключения по websocket
@@ -393,9 +403,7 @@ async def krs(websocket: WebSocket):
         return
 
     # ЗАГЛУШКА: объект КРС (задача 1 «Приём груза в АСС», роверы R001/R002)
-    # создаётся при первом подключении и переживает переподключения клиента
-    if KRS_MOCK is None:
-        KRS_MOCK = FakeKrsClient()
+    # создаётся при старте приложения и переживает переподключения клиента
     krs_mock = KRS_MOCK
 
     logger.log_info(
@@ -472,7 +480,6 @@ async def rover(websocket: WebSocket, id_rover: str):
 
     # проверка регистрации при коннекте: соединение обслуживается, только
     # если ровер с таким id есть в реестре ROVERS
-    global ROVERS
     if id_rover not in ROVERS:
         await websocket.send_json({"REQUEST_ERROR": "Нет зарегистрированного ровера"})
         # логгирование подключения к незарегистрированному роверу
@@ -501,13 +508,10 @@ async def rover(websocket: WebSocket, id_rover: str):
         await websocket.close()
         return
 
-    # ЗАГЛУШКА: для зарегистрированного ровера при первом подключении
-    # создаётся заглушка состояния (плейсхолдер-значение реестра
-    # заменяется на FakeRover); состояние переживает переподключения
+    # ЗАГЛУШКА: заглушка ровера создаётся при старте приложения (lifespan)
+    # и переживает переподключения; задачные поля статуса пишет только
+    # заглушка КРС — состояние едино с эндпоинтом /api/v1/krs
     rover_mock = ROVERS[id_rover]
-    if not isinstance(rover_mock, FakeRover):
-        rover_mock = FakeRover(rover_id=id_rover)
-        ROVERS[id_rover] = rover_mock
 
     logger.log_info(
         f"{websocket.client.host}:{websocket.client.port}  WebSocket {websocket.url.path} [подписка на состояние ровера {id_rover}]")
