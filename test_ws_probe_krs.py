@@ -4,19 +4,24 @@
 полный снапшот ответа getStatus {"tasks": [...], "rovers": [...]} (не
 накопительный словарь, как в gates/light/conditioning). Заглушка КРС
 (services/mock_krs.py) имитирует по llm/info_krs.md задачу 1 «Приём груза
-в АСС» для ровера R001 при весе и центре масс груза в зоне допуска: шаги
-проходят последовательно 0-1-2-3-4-6-7-8-9-14 с интервалом STEP_INTERVAL_SEC
-(12 с), аварийные ветки (шаги 5 и 10-13) не выполняются — taskAlarms и
-faults всегда пусты. Заряд батареи R001 — 100% в начале задачи и -1%
-каждые CHARGE_INTERVAL_SEC (20 с) до её окончания.
+в АСС» для ровера R001; вариант последовательности шагов выбирается по
+полю task_id (llm/info_krs_task1_mod.md): "01" и прочие (uuid-12) — вес
+и центр масс в допуске (шаги 0,1,2,3,4,6,7,8,9,14), "02" — ровер не смог
+поднять груз (шаги 0,1,2,3,5,13,14, ошибка после шага 5), "03" — вес
+отличается от заявленного (ошибка после шага 8), "04" — центр масс не в
+норме (шаги 0,1,2,3,4,6,7,10,11,12,13,14, ошибка после шага 10). Шаги
+проходят с интервалом STEP_INTERVAL_SEC (12 с), taskAlarms и faults всегда
+пусты. Заряд батареи R001 — 100% в начале задачи и -1% каждые
+CHARGE_INTERVAL_SEC (20 с) до её окончания.
 
 ВНИМАНИЕ: тест меняет глобальное состояние заглушки (KRS_MOCK переживает
-переподключения). Сценарий 10 ставит новую задачу, которая продолжает
-выполняться на сервере ещё ~110 с после конца теста: повторный прогон
-раньше этого срока упадёт на постановке задачи («Задача уже выполняется»).
-Перед повторным запуском перезапустите сервер или выждите ~2 минуты.
+переподключения). Сценарий 11 останавливает хвостовую задачу сценария 10,
+сценарии 12-14 прогоняют полные циклы вариантов 2-4 (~1-2 мин каждый).
+Остановленная задача остаётся в снапшоте (tasks не пуст): сценарий 1
+следующего прогона ждёт пустой tasks. Перед повторным запуском
+перезапустите сервер.
 
-Сценарии (llm/info_microclimat.md -> llm/info_krs.md):
+Сценарии (llm/info_krs.md; варианты задачи — llm/info_krs_task1_mod.md):
 1. getStatus:0         -> стартовый снапшот: tasks пуст, роверы R001/R002
                           idle, заряд 100, аварий нет
 2. {foo: 1}            -> неверная команда: {"error": ...}
@@ -35,7 +40,18 @@ faults всегда пусты. Заряд батареи R001 — 100% в на�
 9. переподключение     -> новое соединение: тот же завершённый шаг 14
                           (состояние KRS_MOCK переживает переподключения)
 10. новая задача       -> setTask после завершения: шаг 0, заряд снова 100
-11. не getStatus первым сообщением -> ошибка и аккуратное закрытие
+11. остановка задачи   -> {'setTask': {'task_id', 'taskNum', 'finish': true}}
+                          без basket_id/cargoWeight: нет error, ровер idle,
+                          шаги и заряд остановлены (тишина QUIET_SEC);
+                          повторный finish — no-op, getStatus жив
+12. вариант 2 ("02")   -> ровер не смог поднять груз: шаги 0,1,2,3,5,13,14;
+                          error сразу после шага 5; weightedLoad всегда null
+13. вариант 3 ("03")   -> вес отличается от заявленного: шаги как в 7;
+                          error после шага 8; weightedLoad в 0-150 кг,
+                          но != cargoWeight
+14. вариант 4 ("04")   -> центр масс не в норме: шаги 0,1,2,3,4,6,7,10,11,
+                          12,13,14; error после шага 10
+15. не getStatus первым сообщением -> ошибка и аккуратное закрытие
 """
 
 import asyncio
@@ -71,19 +87,38 @@ TASK_PAYLOAD = {
 TASK_SEQUENCE = [0, 1, 2, 3, 4, 6, 7, 8, 9, 14]
 
 # Шаги, на которых ровер поднял рохлю (lift присутствует в taskProgress)
-LIFT_STEPS = (3, 4, 6, 8)
+LIFT_STEPS = (3, 4, 6, 8, 10, 11)
+
+# Варианты задачи 1 по полю task_id (llm/info_krs_task1_mod.md):
+# последовательность шагов; шаг выдачи ошибки в сокет и ключевое слово
+# текста ошибки
+VARIANT_SEQUENCE: dict[str, list[int]] = {
+    "02": [0, 1, 2, 3, 5, 13, 14],                    # ровер не смог поднять груз
+    "03": [0, 1, 2, 3, 4, 6, 7, 8, 9, 14],            # вес отличается от заявленного
+    "04": [0, 1, 2, 3, 4, 6, 7, 10, 11, 12, 13, 14],  # центр масс не в норме
+}
+VARIANT_ERROR: dict[str, tuple[int, str]] = {
+    "02": (5, "поднять"),
+    "03": (8, "отличается"),
+    "04": (10, "центр масс"),
+}
 
 # Таблица (navigation, lift, loaded) ровера R001 по шагам (llm/info_krs.md)
 STEP_ROVER = {
     0: (7, 0, 0),
-    1: (39, 0, 0),
+    1: (33, 0, 0),
     2: (32, 0, 0),
     3: (32, 1, 2),
     4: (38, 1, 2),
+    5: (38, 0, 0),
     6: (7, 1, 2),
     7: (7, 0, 0),
     8: (7, 1, 2),
     9: (7, 0, 0),
+    10: (33, 1, 2),
+    11: (32, 1, 2),
+    12: (38, 0, 0),
+    13: (7, 0, 0),
     14: (7, 0, 0),
 }
 
@@ -94,10 +129,17 @@ STEP_DESC = {
     2: "Ровер в зоне погрузки. Поиск корзины",
     3: "Корзина найдена. Взятие груза и оценка веса",
     4: "Вес груза в норме. Перемещение ровера с грузом в АСС",
+    5: "Вес груза слишком большой. Формирование сообщения об ошибке и передача его в СВП. "
+       "Оставление груза на ПВХ. Перемещение ровера без груза в АСС",
     6: "Груз привезён в АСС. Установка груза на весы",
     7: "Взвешивание и проверка развесовки",
     8: "Вес и центр масс груза в допустимых пределах. Помещение груза в ячейку хранения",
     9: "Ровер в АСС. Груз принят",
+    10: "Вес или центр масс груза не в допустимых пределах. Формирование сообщения об ошибке "
+        "и передача его в СВП. Перемещение груза на площадку временного хранения (ПВХ)",
+    11: "Разгрузка на площадку временного хранения (ПВХ)",
+    12: "Перемещение ровера в АСС",
+    13: "Ровер в АСС. Груз не принят",
     14: "Задача приёма груза в АСС окончена",
 }
 
@@ -282,6 +324,115 @@ def check_task_state(desc: str, msg: dict, step: int, busy: bool,
     check(desc, not problems, problems if problems else "все поля соответствуют шагу")
 
 
+async def run_task_cycle(ws: websockets.ClientConnection, task_id: str) -> list[dict]:
+    """Ставит задачу варианта task_id и собирает все сообщения до финала.
+
+    :param ws:      открытое websocket-соединение
+    :param task_id: task_id постановки — вариант сценария задачи 1
+    :return:        сообщения цикла (снапшоты шагов, тики заряда и ошибка
+                    варианта) в порядке поступления
+    """
+    await ws.send(json.dumps({"setTask": dict(TASK_PAYLOAD, task_id=task_id)}))
+    msgs: list[dict] = []
+    while True:
+        msg = await recv_snapshot(ws, RECV_TIMEOUT_SEC)
+        msgs.append(msg)
+        tp = None if "error" in msg else task_progress(msg)
+        if tp is not None and tp.get("currentStep") == FINAL_STEP:
+            return msgs
+
+
+def check_variant_cycle(desc: str, task_id: str, msgs: list[dict]) -> None:
+    """Проверяет полный цикл варианта задачи 1 (llm/info_krs_task1_mod.md).
+
+    Проверяются: последовательность шагов варианта; ровер R001 по таблице
+    navigation/lift/loaded и stepDesc на каждом шаге; weightedLoad (для
+    варианта 2 всегда null, для 3 — в допуске 0-150, но != cargoWeight);
+    ровер busy до финального шага и idle на нём; ровно одно сообщение error
+    сразу после шага ошибки варианта; заряд — 100% в начале, без роста.
+
+    :param desc:    описание проверки
+    :param task_id: task_id постановки — проверяемый вариант
+    :param msgs:    все сообщения цикла (снапшоты и ошибки) по порядку
+    """
+    problems: list[str] = []
+    sequence = VARIANT_SEQUENCE[task_id]
+    error_step, error_sub = VARIANT_ERROR[task_id]
+    steps: list[int] = []
+    error_idx: list[int] = []
+    charges: list[int] = []
+    for idx, msg in enumerate(msgs):
+        if "error" in msg:
+            error_idx.append(idx)
+            continue
+        tp = task_progress(msg)
+        if tp is None:
+            problems.append(f"сообщение {idx}: в снапшоте нет задачи")
+            continue
+        step = tp.get("currentStep")
+        if not steps or steps[-1] != step:
+            steps.append(step)
+        if tp.get("stepDesc") != STEP_DESC.get(step):
+            problems.append(f"шаг {step}: stepDesc: {tp.get('stepDesc')!r}")
+        # weightedLoad: до взвешивания и в варианте 2 — null; в варианте 3 —
+        # в допуске 0-150 кг, но отличается от заявленного
+        weighted = tp.get("weightedLoad")
+        if step < WEIGHT_STEP or task_id == "02":
+            if weighted is not None:
+                problems.append(f"шаг {step}: weightedLoad не null: {weighted}")
+        elif task_id == "03":
+            if not (isinstance(weighted, (int, float)) and 0 <= weighted <= 150
+                    and weighted != TASK_PAYLOAD["cargoWeight"]):
+                problems.append(f"шаг {step}: weightedLoad: {weighted}")
+        elif weighted != TASK_PAYLOAD["cargoWeight"]:
+            problems.append(f"шаг {step}: weightedLoad: {weighted}")
+        # lift присутствует только на шагах с поднятой рохлей
+        if step in LIFT_STEPS:
+            if tp.get("lift") != 1:
+                problems.append(f"шаг {step}: lift: {tp.get('lift')}")
+        elif "lift" in tp:
+            problems.append(f"шаг {step}: лишний lift: {tp.get('lift')}")
+        # ровер R001: таблица navigation/lift/loaded, state, задача, заряд
+        try:
+            status = rover_status(msg, ROVER_TASK)
+        except KeyError as ex:
+            problems.append(str(ex))
+            continue
+        navigation, lift, loaded = STEP_ROVER[step]
+        for key, value in (("navigation", navigation), ("lift", lift), ("loaded", loaded)):
+            if status.get(key) != value:
+                problems.append(f"шаг {step}: {key} у R001: {status.get(key)} (ожидалось {value})")
+        busy = step != FINAL_STEP
+        if status.get("state") != ("busy" if busy else "idle"):
+            problems.append(f"шаг {step}: state у R001: {status.get('state')}")
+        if busy and (status.get("task_id") != task_id or status.get("taskNum") != 1):
+            problems.append(f"шаг {step}: задача у R001: {status.get('task_id')}, {status.get('taskNum')}")
+        charge = status.get("charge")
+        if not (isinstance(charge, int) and 0 <= charge <= 100):
+            problems.append(f"шаг {step}: charge вне 0-100: {charge}")
+        elif charges and charge > charges[-1]:
+            problems.append(f"шаг {step}: заряд вырос: {charges[-1]} -> {charge}")
+        else:
+            charges.append(charge)
+    # последовательность шагов варианта
+    if steps != sequence:
+        problems.append(f"последовательность шагов {steps} (ожидалась {sequence})")
+    # сообщение error: ровно одно, сразу после шага ошибки варианта
+    if len(error_idx) != 1:
+        problems.append(f"сообщений error {len(error_idx)} (ожидалось 1)")
+    else:
+        prev = msgs[error_idx[0] - 1]
+        prev_tp = task_progress(prev)
+        prev_step = prev_tp.get("currentStep") if prev_tp else None
+        if prev_step != error_step:
+            problems.append(f"error пришёл не после шага {error_step}, а после шага {prev_step}")
+        if error_sub.lower() not in msgs[error_idx[0]]["error"].lower():
+            problems.append(f"текст ошибки: {msgs[error_idx[0]]['error']!r}")
+    if charges and charges[0] != CHARGE_FULL:
+        problems.append(f"заряд в начале задачи {charges[0]} (ожидался {CHARGE_FULL})")
+    check(desc, not problems, problems if problems else "цикл варианта соответствует протоколу")
+
+
 async def main() -> None:
     async with websockets.connect(URL) as ws:
         # 1. Подписка и стартовый снапшот: задач нет, роверы свободны
@@ -416,11 +567,56 @@ async def main() -> None:
         msg = await recv_snapshot(ws, 5)
         check_task_state("новая задача: шаг 0, ровер busy, заряд снова 100",
                          msg, 0, busy=True, charge=CHARGE_FULL)
-        print("ВНИМАНИЕ: хвостовая задача продолжает выполняться на сервере "
-              "ещё ~110 с (см. docstring теста)")
 
-    # 11. Первое сообщение — не getStatus: ошибка и аккуратное закрытие
-    print("\n11) Первое сообщение {'foo': 1}: ошибка и закрытие соединения")
+        # 11. Остановка выполняемой задачи: флаг finish без полей постановки
+        print("\n11) Остановка: {'setTask': {'task_id': ..., 'taskNum': 1, "
+              "'finish': true}} — без basket_id/cargoWeight")
+        await ws.send(json.dumps({
+            "setTask": {"task_id": TASK_PAYLOAD["task_id"], "taskNum": 1, "finish": True}
+        }))
+        msg = await recv_snapshot(ws, 5)
+        check("остановка не выдаёт аварийного сообщения (нет error)",
+              "error" not in msg and "tasks" in msg, msg)
+        check_task_state("после остановки: задача на шаге 0, ровер idle, заряд 100",
+                         msg, 0, busy=False, charge=CHARGE_FULL)
+
+        # повторная остановка — no-op: ни ошибки, ни пуша; окно тишины
+        # доказывает, что шаги (шаг 1 через 12 с) и заряд (тик через 20 с)
+        # остановлены
+        await ws.send(json.dumps({
+            "setTask": {"task_id": TASK_PAYLOAD["task_id"], "taskNum": 1, "finish": True}
+        }))
+        print(f"тишина {QUIET_SEC:.0f} с после остановки: шаги и заряд не идут, "
+              "повторный finish — no-op")
+        quiet_msgs = await collect_for(ws, QUIET_SEC)
+        check("после остановки нет пушей (шаг 1 и тик заряда не приходят)",
+              quiet_msgs == [], quiet_msgs)
+
+        # соединение живо: getStatus отвечает снапшотом остановленной задачи
+        await ws.send(json.dumps({"getStatus": 0}))
+        msg = await recv_snapshot(ws, 5)
+        check_task_state("getStatus после остановки: шаг 0, ровер idle, заряд 100",
+                         msg, 0, busy=False, charge=CHARGE_FULL)
+
+        # 12. Вариант 2 (task_id "02"): ровер не смог поднять груз
+        print('\n12) Вариант 2 (task_id "02"): шаги 0,1,2,3,5,13,14, ошибка после шага 5')
+        msgs = await run_task_cycle(ws, "02")
+        check_variant_cycle('вариант 2: ровер не смог поднять груз', "02", msgs)
+
+        # 13. Вариант 3 (task_id "03"): вес отличается от заявленного
+        print('\n13) Вариант 3 (task_id "03"): шаги 0,1,2,3,4,6,7,8,9,14, '
+              'ошибка после шага 8')
+        msgs = await run_task_cycle(ws, "03")
+        check_variant_cycle('вариант 3: вес отличается от заявленного', "03", msgs)
+
+        # 14. Вариант 4 (task_id "04"): центр масс не в норме
+        print('\n14) Вариант 4 (task_id "04"): шаги 0,1,2,3,4,6,7,10,11,12,13,14, '
+              'ошибка после шага 10')
+        msgs = await run_task_cycle(ws, "04")
+        check_variant_cycle('вариант 4: центр масс не в норме', "04", msgs)
+
+    # 15. Первое сообщение — не getStatus: ошибка и аккуратное закрытие
+    print("\n15) Первое сообщение {'foo': 1}: ошибка и закрытие соединения")
     async with websockets.connect(URL) as ws:
         await ws.send(json.dumps({"foo": 1}))
         msg = await recv_snapshot(ws, 5)
