@@ -15,11 +15,9 @@
 CHARGE_INTERVAL_SEC (20 с) до её окончания.
 
 ВНИМАНИЕ: тест меняет глобальное состояние заглушки (KRS_MOCK переживает
-переподключения). Сценарий 11 останавливает хвостовую задачу сценария 10,
-сценарии 12-14 прогоняют полные циклы вариантов 2-4 (~1-2 мин каждый).
-Остановленная задача остаётся в снапшоте (tasks не пуст): сценарий 1
-следующего прогона ждёт пустой tasks. Перед повторным запуском
-перезапустите сервер.
+переподключения): сценарии 7-14 выполняют задачи, и к концу теста заряд
+ровера R001 меньше 100 (сценарий 1 следующего прогона ждёт idle-роверы
+с зарядом 100). Перед повторным запуском перезапустите сервер.
 
 Сценарии (llm/info_krs.md; варианты задачи — llm/info_krs_task1_mod.md):
 1. getStatus:0         -> стартовый снапшот: tasks пуст, роверы R001/R002
@@ -37,13 +35,15 @@ CHARGE_INTERVAL_SEC (20 с) до её окончания.
                           уже выполняется»; заряд 100 -> 95 (тики по 20 с);
                           R002 не меняется; инварианты во всех сообщениях
 8. тишина после финала -> за 25 с нет пушей: заряд и статус зафиксированы
-9. переподключение     -> новое соединение: тот же завершённый шаг 14
+9. переподключение     -> новое соединение: getStatus после завершения
+                          задачи возвращает tasks [], заряд прежний
                           (состояние KRS_MOCK переживает переподключения)
 10. новая задача       -> setTask после завершения: шаг 0, заряд снова 100
-11. остановка задачи   -> {'setTask': {'task_id', 'taskNum', 'finish': true}}
-                          без basket_id/cargoWeight: нет error, ровер idle,
-                          шаги и заряд остановлены (тишина QUIET_SEC);
-                          повторный finish — no-op, getStatus жив
+11. снятие задачи      -> {'setTask': {'task_id', 'taskNum', 'finish': true}}
+                          без basket_id/cargoWeight: нет error, задача снята
+                          (tasks []), ровер idle, шаги и заряд остановлены
+                          (тишина QUIET_SEC); повторный finish — no-op,
+                          getStatus жив
 12. вариант 2 ("02")   -> ровер не смог поднять груз: шаги 0,1,2,3,5,13,14;
                           error сразу после шага 5; weightedLoad всегда null
 13. вариант 3 ("03")   -> вес отличается от заявленного: шаги как в 7;
@@ -554,12 +554,14 @@ async def main() -> None:
               quiet_msgs == [], quiet_msgs)
 
     # 9. Переподключение: состояние KRS_MOCK переживает переподключения
-    print("\n9) Переподключение: новое соединение видит завершённую задачу")
+    print("\n9) Переподключение: getStatus после завершения задачи — tasks []")
     async with websockets.connect(URL) as ws:
         await ws.send(json.dumps({"getStatus": 0}))
         msg = await recv_snapshot(ws, 5)
-        check_task_state("переподключение: шаг 14, ровер idle, заряд прежний",
-                         msg, FINAL_STEP, busy=False, charge=final_charge)
+        status = rover_status(msg, ROVER_TASK)
+        check("переподключение: tasks [], ровер idle, заряд прежний",
+              msg.get("tasks") == [] and status.get("state") == "idle"
+              and status.get("charge") == final_charge, msg)
 
         # 10. Новая задача после завершения: шаг 0, заряд снова 100
         print("\n10) setTask после завершения: новая задача с зарядом 100")
@@ -568,35 +570,40 @@ async def main() -> None:
         check_task_state("новая задача: шаг 0, ровер busy, заряд снова 100",
                          msg, 0, busy=True, charge=CHARGE_FULL)
 
-        # 11. Остановка выполняемой задачи: флаг finish без полей постановки
-        print("\n11) Остановка: {'setTask': {'task_id': ..., 'taskNum': 1, "
+        # 11. Снятие задачи: флаг finish без полей постановки
+        print("\n11) Снятие задачи: {'setTask': {'task_id': ..., 'taskNum': 1, "
               "'finish': true}} — без basket_id/cargoWeight")
         await ws.send(json.dumps({
             "setTask": {"task_id": TASK_PAYLOAD["task_id"], "taskNum": 1, "finish": True}
         }))
         msg = await recv_snapshot(ws, 5)
-        check("остановка не выдаёт аварийного сообщения (нет error)",
+        check("снятие не выдаёт аварийного сообщения (нет error)",
               "error" not in msg and "tasks" in msg, msg)
-        check_task_state("после остановки: задача на шаге 0, ровер idle, заряд 100",
-                         msg, 0, busy=False, charge=CHARGE_FULL)
+        status = rover_status(msg, ROVER_TASK)
+        check("после снятия: tasks [], ровер idle, в АСС, без задачи, заряд 100",
+              msg.get("tasks") == [] and status.get("state") == "idle"
+              and status.get("navigation") == 7 and status.get("task_id") is None
+              and status.get("charge") == CHARGE_FULL, msg)
 
-        # повторная остановка — no-op: ни ошибки, ни пуша; окно тишины
+        # повторное снятие — no-op: ни ошибки, ни пуша; окно тишины
         # доказывает, что шаги (шаг 1 через 12 с) и заряд (тик через 20 с)
         # остановлены
         await ws.send(json.dumps({
             "setTask": {"task_id": TASK_PAYLOAD["task_id"], "taskNum": 1, "finish": True}
         }))
-        print(f"тишина {QUIET_SEC:.0f} с после остановки: шаги и заряд не идут, "
+        print(f"тишина {QUIET_SEC:.0f} с после снятия: шаги и заряд не идут, "
               "повторный finish — no-op")
         quiet_msgs = await collect_for(ws, QUIET_SEC)
-        check("после остановки нет пушей (шаг 1 и тик заряда не приходят)",
+        check("после снятия нет пушей (шаг 1 и тик заряда не приходят)",
               quiet_msgs == [], quiet_msgs)
 
-        # соединение живо: getStatus отвечает снапшотом остановленной задачи
+        # соединение живо: getStatus после снятия отвечает tasks []
         await ws.send(json.dumps({"getStatus": 0}))
         msg = await recv_snapshot(ws, 5)
-        check_task_state("getStatus после остановки: шаг 0, ровер idle, заряд 100",
-                         msg, 0, busy=False, charge=CHARGE_FULL)
+        status = rover_status(msg, ROVER_TASK)
+        check("getStatus после снятия: tasks [], ровер idle, заряд 100",
+              msg.get("tasks") == [] and status.get("state") == "idle"
+              and status.get("charge") == CHARGE_FULL, msg)
 
         # 12. Вариант 2 (task_id "02"): ровер не смог поднять груз
         print('\n12) Вариант 2 (task_id "02"): шаги 0,1,2,3,5,13,14, ошибка после шага 5')
