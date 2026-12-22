@@ -13,9 +13,9 @@
 последовательность. Вариантов и ошибок у задачи 3 нет; поля weightedLoad
 в taskProgress нет (оно присутствует только в задаче приёма груза).
 taskAlarms и faults всегда пусты. Заряд батареи R001 — 100% в начале
-задачи и -1% каждые CHARGE_INTERVAL_SEC (20 с) до её окончания. После
-финального шага 16 (и при снятии командой finish) заглушка автоматически
-рассылает подписчикам снапшот с "tasks": [] — как при команде getStatus.
+задачи и -1% каждые CHARGE_INTERVAL_SEC (20 с) до её окончания. Завершённая
+задача остаётся в списке: снапшот "tasks": [] автоматически не приходит —
+только по снятию командой finish.
 
 ВНИМАНИЕ: тест меняет глобальное состояние заглушки (KRS_MOCK переживает
 переподключения): сценарии 6-9 выполняют задачи и к концу теста заряд
@@ -37,10 +37,16 @@ taskAlarms и faults всегда пусты. Заряд батареи R001 —
                             на шаге без подтверждения -> error; повторный
                             setTask -> «Задача уже выполняется»; заряд
                             100 -> далее только -1 каждые 20 с; R002 не
-                            меняется; хвост — снапшот tasks []
-7. после финала           -> окно тишины: шаги и заряд остановлены
+                            меняется; финальный шаг 16 — последнее
+                            сообщение (задача остаётся в списке)
+7. после финала           -> задача остаётся в списке на шаге 16 (ровер
+                            idle, заряд зафиксирован): авто-снапшота
+                            tasks [] нет (окно 5 с), getStatus показывает
+                            задачу; finish -> снапшот tasks [], затем
+                            окно тишины (шаги и заряд остановлены)
 8. короткий цикл          -> Refueling=0, CargoPresent=0: шаги 0-7, 15, 16
-                            (шаги 8-14 пропущены), подтверждения на 3 и 5
+                            (шаги 8-14 пропущены), подтверждения на 3 и 5;
+                            после цикла — снятие finish: снапшот tasks []
 9. снятие на шаге 3       -> во время ожидания подтверждения finish:
                             tasks [], ровер idle, повторный finish — no-op,
                             тишина (шаги и заряд остановлены), getStatus жив
@@ -475,17 +481,33 @@ async def main() -> None:
         check("ход заряда: 100 -> 99 -> ... без скачков",
               charge_seen == list(range(CHARGE_FULL, charge_seen[-1] - 1, -1)), charge_seen)
 
-        # хвост: сразу за финальным шагом — снапшот tasks []
+        # 7. После финала: задача остаётся в списке, авто-снапшота tasks []
+        #    нет; снапшот tasks [] приходит только по снятию (finish)
+        print(f"\n7) После финала: задача остаётся в списке, авто-снапшота нет; "
+              f"снятие finish -> tasks [] и {QUIET_SEC:.0f} с тишины")
+        # нет автоматического снапшота tasks [] после финального шага
+        no_auto_msgs = await collect_for(ws, 5.0)
+        check("после финального шага нет автоматического снапшота tasks []",
+              no_auto_msgs == [], no_auto_msgs)
+        # getStatus: завершённая задача в списке на финальном шаге 16
+        await ws.send(json.dumps({"getStatus": 0}))
+        msg = await recv_snapshot(ws, 5)
+        tp = task_progress(msg)
+        status = rover_status(msg, ROVER_TASK)
+        check("getStatus: завершённая задача в списке на шаге 16, ровер idle",
+              tp is not None and tp.get("currentStep") == FINAL_STEP
+              and status.get("state") == "idle"
+              and status.get("charge") == charge_seen[-1], msg)
+        # снятие — единственный способ очистить список: снапшот tasks []
+        await ws.send(json.dumps({"setTask": {
+            "task_id": TASK_PAYLOAD["task_id"], "taskNum": 3, "finish": True}}))
         msg = await recv_snapshot(ws, 5)
         status = rover_status(msg, ROVER_TASK)
-        check("сразу за финалом автоматически пришёл снапшот tasks []",
+        check("по finish пришёл снапшот tasks [], ровер idle, заряд зафиксирован",
               msg.get("tasks") == [] and status.get("state") == "idle"
               and status.get("charge") == charge_seen[-1], msg)
-
-        # 7. После финала: шаги и заряд остановлены — окно тишины
-        print(f"\n7) После финала: {QUIET_SEC:.0f} с тишины (заряд зафиксирован)")
         quiet_msgs = await collect_for(ws, QUIET_SEC)
-        check("после финала нет пушей (заряд не уменьшается)",
+        check("после снятия нет пушей (заряд не уменьшается)",
               quiet_msgs == [], quiet_msgs)
 
     # 8. Короткий цикл: Refueling=0, CargoPresent=0 — шаги 8-14 пропущены
@@ -519,9 +541,13 @@ async def main() -> None:
                 await ws.send(approval_msg(payload))
         check("последовательность короткого цикла (шаги 8-14 пропущены)",
               steps_seen == SEQUENCE_SHORT, steps_seen)
+        # завершённая задача остаётся в списке: снимаем её finish —
+        # снапшот tasks [] (следующему сценарию нужен пустой список)
+        await ws.send(json.dumps({"setTask": {
+            "task_id": payload["task_id"], "taskNum": 3, "finish": True}}))
         msg = await recv_snapshot(ws, 5)
         status = rover_status(msg, ROVER_TASK)
-        check("хвост короткого цикла: tasks [], ровер idle",
+        check("снятие после короткого цикла: tasks [], ровер idle",
               msg.get("tasks") == [] and status.get("state") == "idle", msg)
 
         # 9. Снятие во время ожидания подтверждения (шаг 3)

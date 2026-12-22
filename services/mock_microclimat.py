@@ -38,7 +38,7 @@ CLIMATE_SET_TEMP_TAG = "rTemperatureSet"
 SIM_STEP_SEC = 1.0
 
 # Скорость плавного изменения температуры, °C/с (llm/info_microclimat_v2.md)
-TEMP_RATE = 0.1
+TEMP_RATE = 0.2
 
 # Изменение температуры за один шаг имитации, °C
 TEMP_STEP = round(TEMP_RATE * SIM_STEP_SEC, 10)
