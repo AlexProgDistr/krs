@@ -3,7 +3,9 @@
 Класс FakeKrsClient хранит состояние задач КРС (статус роверов — в их
 заглушках, services/mock_rover.py) и обрабатывает команды протокола:
 - getStatus — снапшот: список задач (taskInput + taskProgress) и роверы;
-- setTask — постановка задачи 1 «Приём груза в АСС»;
+- setTask — постановка задачи 1 «Приём груза в АСС» или задачи 3
+  «Подготовка БВС к вылету» (llm/info_krs_task3.md); тем же флагом
+  передаются команды оператора: approved — подтверждение шага задачи 3;
 - finish — флаг в taskInputPayload команды setTask: снятие выполняемой
   задачи (валидация полей постановки не выполняется, поэтому команда
   остановки не выдаёт аварийного сообщения); задача снимается — состояние
@@ -24,6 +26,16 @@
 Аварии задачи (taskAlarms) и роверов (faults) не имитируются: ошибки
 вариантов выдаются только сообщением error в сокет.
 
+Имитируется задача 3 «Подготовка БВС к вылету» (llm/info_krs_task3.md):
+шаги 0-16 с тем же интервалом STEP_INTERVAL_SEC. На шагах 3, 5, 10, 12
+переход к следующему шагу стоит до подтверждения оператора — команды
+setTask с флагом approved и совпадающими с задачей task_id/taskNum;
+подтверждение чужой задачи либо шага, не требующего подтверждения, —
+ошибка. Ветка на шаге 7 зависит от CargoPresent: 0 — шаги 8-14
+пропускаются (за шагом 7 следует шаг 15), 1 — полная последовательность.
+Вариантов и ошибок у задачи 3 нет; поля weightedLoad в taskProgress нет —
+оно присутствует только в задаче приёма груза.
+
 Статус роверов хранится в их заглушках (services/mock_rover.py): заглушка
 КРС — единственный инициатор задачных полей ровера (navigation, lift,
 loaded, state, task_id, taskNum, charge) — при каждом событии задачи она
@@ -32,7 +44,8 @@ loaded, state, task_id, taskNum, charge) — при каждом событии 
 исполняющего задачу, замораживает прогресс шагов и расход заряда
 (отсчёт интервалов стоит), continue возобновляет с места остановки.
 
-Завершённая (шаг 14) и снятая (команда finish) задача удаляется из
+Завершённая (финальный шаг: 14 — задача 1, 16 — задача 3) и снятая
+(команда finish) задача удаляется из
 списка, и подписчикам автоматически рассылается снапшот как при команде
 getStatus: сразу за пушем финального шага приходит снапшот с
 "tasks": [].
@@ -110,8 +123,9 @@ NAV_ASS = 7
 LIFT_DOWN = 0
 LIFT_UP = 1
 
-# loaded ровера: 0 — пустой, 2 — с полезной нагрузкой
+# loaded ровера: 0 — пустой, 1 — с БВС, 2 — с полезной нагрузкой
 LOADED_EMPTY = 0
+LOADED_UAV = 1
 LOADED_USEFUL = 2
 
 # Заряд батареи в начале задачи, %
@@ -163,8 +177,109 @@ STEP_ROVER: dict[int, tuple[int, int, int]] = {
 }
 
 
+# --- Задача 3 «Подготовка БВС к вылету» (llm/info_krs_task3.md) ---
+
+# Номер задачи 3
+TASK_NUM_UAV_PREP = 3
+# Общее количество шагов задачи 3 (шаги 0-16)
+TOTAL_STEPS_3 = 17
+# Финальный шаг задачи 3: задача окончена
+FINAL_STEP_3 = 16
+# Шаги задачи 3, требующие подтверждения оператора: переход к следующему
+# шагу стоит, пока по setTask не придёт подтверждение (флаг approved)
+APPROVAL_STEPS_3 = (3, 5, 10, 12)
+
+# Последовательности шагов задачи 3: на шаге 7 ветка по CargoPresent —
+# без полезной нагрузки (0) шаги 8-14 пропускаются (за шагом 7 — шаг 15)
+SEQUENCE_3_FULL: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+SEQUENCE_3_NO_CARGO: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 15, 16)
+
+# Описание шагов задачи 3 (llm/info_krs_task3.md)
+STEP_DESC_3: dict[int, str] = {
+    0: "Ожидание начала выполнения задачи. Контрольная проверка систем, выбор ровера и т.п.",
+    1: "Перемещение ровера к месту хранения БВС",
+    2: "Ровер у места хранения БВС. Забирает БВС",
+    3: "Ожидание подтверждения оператора что ровер забрал БВС из места хранения БВС. "
+       "Для перехода к следующему шагу ждем подтверждения согласно описанному "
+       "в пункте «Постановка и снятие задачи номер 3: Подготовка БВС к вылету»",
+    4: "Перемещение БВС к МХГ",
+    5: "БВС у МХГ. Ожидание окончания заправки. Для перехода к следующему шагу "
+       "ждем подтверждения согласно описанному в пункте «Постановка и снятие задачи "
+       "номер 3: Подготовка БВС к вылету»",
+    6: "Перемещение ровера с БВС на ВПП",
+    7: "БВС на ВПП. Перемещение ровера в МХЗ. (если CargoPresent = 0 далее шаг 15)",
+    8: "Ровер в МХЗ. Ожидание получение груза ровером",
+    9: "Перемещение ровера с грузом на ВПП",
+    10: "Ровер на ВПП и спозиционировался под БВС. Ожидание разрешения на переход "
+        "к следующему шагу. Для перехода к следующему шагу ждем подтверждения "
+        "согласно описанному в пункте «Постановка и снятие задачи номер 3: "
+        "Подготовка БВС к вылету»",
+    11: "Ровер поднимает рохлю",
+    12: "Рохля поднята, ожидание разрешения на переход к следующему шагу. "
+        "Для перехода к следующему шагу ждем подтверждения согласно описанному "
+        "в пункте «Постановка и снятие задачи номер 3: Подготовка БВС к вылету»",
+    13: "Ровер опускает рохлю.",
+    14: "ПН на БВС. Рохля опущена. Перемещение ровера в МХЗ",
+    15: "Ровер в МХЗ",
+    16: "Задача подготовки БВС к вылету окончена",
+}
+
+# Значения полей ровера (navigation, lift, loaded) по шагам задачи 3
+# (таблица «Значение полей на разных этапах (шагах) задачи»,
+# llm/info_krs_task3.md): navigation — 7 в АСС, 21 АСС -> место хранения
+# БВС, 9 в месте хранения БВС, 15 место хранения БВС -> МХГ, 1 в МХГ,
+# 10 МХГ -> ВПП1, 36 ВПП1 -> АСС, 34 АСС -> ВПП1, 3 в ПВВ1; loaded —
+# 1 с БВС, 2 с полезной нагрузкой
+STEP_ROVER_3: dict[int, tuple[int, int, int]] = {
+    0: (NAV_ASS, LIFT_DOWN, LOADED_EMPTY),
+    1: (21, LIFT_DOWN, LOADED_EMPTY),
+    2: (9, LIFT_DOWN, LOADED_USEFUL),
+    3: (9, LIFT_UP, LOADED_UAV),
+    4: (15, LIFT_UP, LOADED_UAV),
+    5: (1, LIFT_DOWN, LOADED_EMPTY),
+    6: (10, LIFT_UP, LOADED_UAV),
+    7: (36, LIFT_DOWN, LOADED_EMPTY),
+    8: (NAV_ASS, LIFT_DOWN, LOADED_USEFUL),
+    9: (34, LIFT_DOWN, LOADED_USEFUL),
+    10: (3, LIFT_DOWN, LOADED_USEFUL),
+    11: (3, LIFT_UP, LOADED_USEFUL),
+    12: (3, LIFT_UP, LOADED_USEFUL),
+    13: (3, LIFT_UP, LOADED_EMPTY),
+    14: (36, LIFT_DOWN, LOADED_EMPTY),
+    15: (NAV_ASS, LIFT_DOWN, LOADED_EMPTY),
+    16: (NAV_ASS, LIFT_DOWN, LOADED_EMPTY),
+}
+
+
+# Определения задач, исполняемых заглушкой: поля taskProgress и ровера
+# вычисляются по таблицам выполняемой задачи (её taskNum)
+TASKS: dict[int, dict] = {
+    # задача 1 «Приём груза в АСС»: взвешивание на шаге 7, подтверждения
+    # оператора не требуются
+    TASK_NUM_RECEIVE: {
+        "total_steps": TOTAL_STEPS,
+        "final_step": FINAL_STEP,
+        "weight_step": WEIGHT_STEP,   # None — задача без взвешивания
+        "step_desc": STEP_DESC,
+        "step_rover": STEP_ROVER,
+        "approval_steps": (),
+    },
+    # задача 3 «Подготовка БВС к вылету»: без взвешивания, шаги 3, 5, 10, 12
+    # требуют подтверждения оператора
+    TASK_NUM_UAV_PREP: {
+        "total_steps": TOTAL_STEPS_3,
+        "final_step": FINAL_STEP_3,
+        "weight_step": None,
+        "step_desc": STEP_DESC_3,
+        "step_rover": STEP_ROVER_3,
+        "approval_steps": APPROVAL_STEPS_3,
+    },
+}
+
+
 class FakeKrsClient:
-    """Имитация КРС: задача 1 «Приём груза в АСС», роверы R001/R002, пуши изменений."""
+    """Имитация КРС: задачи 1 «Приём груза в АСС» и 3 «Подготовка БВС
+    к вылету», роверы R001/R002, пуши изменений."""
 
     def __init__(self, rovers: dict[str, FakeRover]) -> None:
         """
@@ -179,10 +294,12 @@ class FakeKrsClient:
         self.weighted_load: float | None = None   # результат взвешивания на весах
         self.finished: bool = True                # задача не выполняется
         self._rovers: dict[str, FakeRover] = rovers  # заглушки роверов (единое состояние)
-        self._frozen: bool = False                 # пауза ровера: шаги и заряд заморожены
+        self._frozen: bool = False                    # пауза ровера: шаги и заряд заморожены
         self._queues: list[asyncio.Queue] = []    # очереди пушей соединений
         self._steps_task: asyncio.Task | None = None  # фоновая задача перехода по шагам
         self._charge_task: asyncio.Task | None = None  # фоновая задача уменьшения заряда
+        # подтверждение оператора шага задачи 3 (setTask с флагом approved)
+        self._approval: asyncio.Event = asyncio.Event()
         for rover in rovers.values():
             rover.set_controller(self)
 
@@ -230,18 +347,32 @@ class FakeKrsClient:
             ],
         }
 
+    def _task_def(self) -> dict:
+        """Определение выполняемой задачи (таблицы шагов и полей ровера).
+
+        Задача определяется по taskNum выполняемой taskInputPayload;
+        вызывается только пока задача поставлена (task_input не None).
+
+        :return: словарь из TASKS для текущей задачи
+        """
+        return TASKS[self.task_input["taskNum"]]
+
     def _task_progress(self) -> dict:
         """Элемент массива tasks: taskInput + taskProgress выполняемой/завершённой задачи."""
+        task_def = self._task_def()
         step = self.current_step
-        _, lift, _ = STEP_ROVER[step]
+        _, lift, _ = task_def["step_rover"][step]
         task_progress: dict = {
             "currentStep": step,
-            "totalSteps": TOTAL_STEPS,
-            "stepDesc": STEP_DESC[step],
+            "totalSteps": task_def["total_steps"],
+            "stepDesc": task_def["step_desc"][step],
             "taskAlarms": [],  # аварий по задаче не бывает
-            "weightedLoad": self.weighted_load,
-            "zones": [{"zone": 0, "status": 0}],
         }
+        # результат взвешивания присутствует только в задаче приёма груза
+        # (llm/info_krs_task3.md); в задаче 3 поля weightedLoad нет
+        if task_def["weight_step"] is not None:
+            task_progress["weightedLoad"] = self.weighted_load
+        task_progress["zones"] = [{"zone": 0, "status": 0}]
         # lift присутствует только на шагах, где ровер поднял рохлю
         if lift == LIFT_UP:
             task_progress["lift"] = lift
@@ -259,7 +390,7 @@ class FakeKrsClient:
         """
         rover = self._rovers[ROVER_TASK]
         if self.current_step is not None:
-            navigation, lift, loaded = STEP_ROVER[self.current_step]
+            navigation, lift, loaded = self._task_def()["step_rover"][self.current_step]
         else:
             navigation, lift, loaded = NAV_ASS, LIFT_DOWN, LOADED_EMPTY
         busy = not self.finished
@@ -270,42 +401,66 @@ class FakeKrsClient:
             navigation=navigation, lift=lift, loaded=loaded,
         )
 
-    # --- команда setTask (llm/info_krs.md) ---
+    # --- команда setTask (llm/info_krs.md, llm/info_krs_task3.md) ---
     def start_task(self, payload: dict) -> None:
-        """Постановка задачи 1 «Приём груза в АСС» для ровера R001.
+        """Постановка задачи 1 «Приём груза в АСС» или задачи 3
+        «Подготовка БВС к вылету» для ровера R001.
 
         Если в payload присутствует истиный флаг finish, это команда
-        досрочной остановки: валидация полей постановки не выполняется,
-        выполняется stop_task().
+        снятия выполняемой задачи: валидация полей постановки не
+        выполняется, выполняется stop_task(). Если присутствует истиный
+        флаг approved, это подтверждение оператора шага задачи 3:
+        выполняется _approve_step().
 
         Задача сбрасывается на шаг 0, заряд ровера становится 100% и
         запускаются фоновые циклы перехода по шагам (интервал
         STEP_INTERVAL_SEC) и уменьшения заряда (CHARGE_INTERVAL_SEC).
-        Вариант последовательности шагов и ошибка варианта выбираются
-        по полю task_id (llm/info_krs_task1_mod.md): "01" и прочие — без
-        ошибок, "02" — ровер не смог поднять груз, "03" — вес отличается
-        от заявленного, "04" — центр масс не в норме.
+        Для задачи 1 вариант последовательности шагов и ошибка варианта
+        выбираются по полю task_id (llm/info_krs_task1_mod.md). Для
+        задачи 3 вариантов нет: CargoPresent = 1 — полная
+        последовательность шагов 0-16, CargoPresent = 0 — шаги 8-14
+        пропускаются (за шагом 7 следует шаг 15); на шагах 3, 5, 10, 12
+        переход стоит до подтверждения оператора (setTask с approved).
         Изменение рассылается подписчикам. Повторная постановка во время
         выполнения задачи отклоняется ошибкой ValueError.
 
-        :param payload: taskInputPayload — task_id, taskNum, basket_id,
-                        cargoWeight; либо объект с флагом finish для
-                        остановки выполняемой задачи
+        :param payload: taskInputPayload — поля постановки задачи 1
+                        (task_id, taskNum, basket_id, cargoWeight) или
+                        задачи 3 (task_id, taskNum, VPP_id, Refueling,
+                        CargoPresent, basket_id); либо объект с флагом
+                        finish (снятие) или approved (подтверждение шага)
         :raises ValueError: невалидный payload или задача уже выполняется
         """
         # команда остановки: флаг finish не требует полей постановки задачи
         if isinstance(payload, dict) and payload.get("finish"):
             self.stop_task()
             return
+        # подтверждение шага задачи 3: флаг approved обрабатывается
+        # отдельно от постановки
+        if isinstance(payload, dict) and payload.get("approved"):
+            self._approve_step(payload)
+            return
         if not self.finished:
             raise ValueError("Задача уже выполняется, повторная постановка отклоняется")
-        self.task_input = self._validate_payload(payload)
-        # вариант последовательности шагов выбирается по task_id
-        self.variant = KRS_VARIANTS.get(self.task_input["task_id"], VARIANT_DEFAULT)
+        # валидация и параметры — по номеру задачи в payload
+        if isinstance(payload, dict) and payload.get("taskNum") == TASK_NUM_UAV_PREP:
+            self.task_input = self._validate_payload_uav(payload)
+            # ветка шага 7: без полезной нагрузки шаги 8-14 пропускаются
+            if self.task_input["CargoPresent"] == 1:
+                sequence = SEQUENCE_3_FULL
+            else:
+                sequence = SEQUENCE_3_NO_CARGO
+            self.variant = {"sequence": sequence, "error_step": None,
+                           "error_text": None, "weighted_differs": False}
+        else:
+            self.task_input = self._validate_payload(payload)
+            # вариант последовательности шагов задачи 1 выбирается по task_id
+            self.variant = KRS_VARIANTS.get(self.task_input["task_id"], VARIANT_DEFAULT)
         self.current_step = self.variant["sequence"][0]
         self.weighted_load = None
         self.finished = False
         self._frozen = False
+        self._approval.clear()
         # в начале выполнения задачи заряд ровера всегда 100%
         self._rovers[ROVER_TASK].apply_charge(CHARGE_FULL)
         self._sync_rover()
@@ -326,13 +481,15 @@ class FakeKrsClient:
     def stop_task(self) -> None:
         """Снятие выполняемой задачи (команда finish).
 
-        Отменяет фоновые циклы перехода по шагам и уменьшения заряда и
-        сбрасывает состояние задачи (taskInput, текущий шаг, результат
-        взвешивания), поэтому ответ на следующий getStatus содержит
-        пустой массив tasks, а ровер переходит в idle. Подписчикам
-        автоматически рассылается снапшот как при команде getStatus.
-        Снятие при отсутствии выполняемой задачи — молчаливый no-op:
-        команда остановки никогда не выдаёт аварийного сообщения.
+        Отменяет фоновые циклы перехода по шагам и уменьшения заряда
+        (в том числе ожидание подтверждения оператора, если задача стояла
+        на шаге 3/5/10/12) и сбрасывает состояние задачи (taskInput,
+        текущий шаг, результат взвешивания), поэтому ответ на следующий
+        getStatus содержит пустой массив tasks, а ровер переходит
+        в idle. Подписчикам автоматически рассылается снапшот как при
+        команде getStatus. Снятие при отсутствии выполняемой задачи —
+        молчаливый no-op: команда остановки никогда не выдаёт аварийного
+        сообщения.
         """
         if self.finished:
             return
@@ -342,6 +499,7 @@ class FakeKrsClient:
         self._steps_task = None
         self._charge_task = None
         self._frozen = False
+        self._approval.clear()
         self._clear_task()
         self.finished = True
         self._sync_rover()
@@ -365,7 +523,8 @@ class FakeKrsClient:
         except (TypeError, ValueError) as ex:
             raise ValueError(f"Неверное значение поля в taskInputPayload: {ex}") from ex
         if task_num != TASK_NUM_RECEIVE:
-            raise ValueError(f"Заглушка выполняет только задачу {TASK_NUM_RECEIVE} (Приём груза в АСС)")
+            raise ValueError(f"Заглушка выполняет только задачу 1 (Приём груза в АСС) "
+                             f"или задачу 3 (Подготовка БВС к вылету), получена задача {task_num}")
         if not CARGO_WEIGHT_MIN <= cargo_weight <= CARGO_WEIGHT_MAX:
             raise ValueError(
                 f"cargoWeight должен быть в диапазоне {CARGO_WEIGHT_MIN}-{CARGO_WEIGHT_MAX} кг")
@@ -376,42 +535,138 @@ class FakeKrsClient:
             "cargoWeight": cargo_weight,
         }
 
+    @staticmethod
+    def _validate_payload_uav(payload: dict) -> dict:
+        """Проверка taskInputPayload задачи 3 «Подготовка БВС к вылету»
+        (llm/info_krs_task3.md).
+
+        :raises ValueError: отсутствует поле, неверный тип или значение
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("taskInputPayload должен быть объектом")
+        try:
+            task_id = str(payload["task_id"])
+            task_num = int(payload["taskNum"])
+            vpp_id = int(payload["VPP_id"])
+            refueling = int(payload["Refueling"])
+            cargo_present = int(payload["CargoPresent"])
+            basket_id = str(payload["basket_id"])
+        except KeyError as ex:
+            raise ValueError(f"Отсутствует поле {ex.args[0]} в taskInputPayload") from ex
+        except (TypeError, ValueError) as ex:
+            raise ValueError(f"Неверное значение поля в taskInputPayload: {ex}") from ex
+        if task_num != TASK_NUM_UAV_PREP:
+            raise ValueError(f"Заглушка выполняет только задачу {TASK_NUM_UAV_PREP} "
+                             f"(Подготовка БВС к вылету)")
+        if vpp_id not in (1, 2):
+            raise ValueError("VPP_id должен быть 1 (ВПП № 1) или 2 (ВПП № 2)")
+        if refueling not in (0, 1):
+            raise ValueError("Refueling должен быть 0 (без дозаправки) или 1 (с дозаправкой)")
+        if cargo_present not in (0, 1):
+            raise ValueError("CargoPresent должен быть 0 (без полезной нагрузки) "
+                             "или 1 (с полезной нагрузкой)")
+        # CargoPresent всегда принимает 0, если Refueling = 0 (протокол)
+        if refueling == 0 and cargo_present != 0:
+            raise ValueError("CargoPresent всегда принимает 0, если Refueling = 0")
+        return {
+            "task_id": task_id,
+            "taskNum": task_num,
+            "VPP_id": vpp_id,
+            "Refueling": refueling,
+            "CargoPresent": cargo_present,
+            "basket_id": basket_id,
+        }
+
+    # --- подтверждение шага оператором (задача 3) ---
+    def _approve_step(self, payload: dict) -> None:
+        """Подтверждение оператором текущего шага задачи 3 (флаг approved).
+
+        Подтверждение принимается только для выполняемой задачи: task_id и
+        taskNum команды должны совпадать с постановкой, а текущий шаг —
+        входить в число шагов, требующих подтверждения (3, 5, 10, 12).
+        Подтверждение не меняет полей задачи: переход к следующему шагу
+        произойдёт через STEP_INTERVAL_SEC.
+
+        :param payload: taskInputPayload подтверждения — task_id, taskNum,
+                        approved
+        :raises ValueError: нет выполняемой задачи, не совпадают task_id/
+                            taskNum либо шаг не требует подтверждения
+        """
+        if self.finished or self.task_input is None:
+            raise ValueError("Нет выполняемой задачи: подтверждать нечего")
+        try:
+            task_id = str(payload["task_id"])
+            task_num = int(payload["taskNum"])
+        except KeyError as ex:
+            raise ValueError(f"Отсутствует поле {ex.args[0]} в taskInputPayload") from ex
+        except (TypeError, ValueError) as ex:
+            raise ValueError(f"Неверное значение поля в taskInputPayload: {ex}") from ex
+        if task_id != self.task_input["task_id"]:
+            raise ValueError("task_id подтверждения не совпадает с выполняемой задачей")
+        if task_num != self.task_input["taskNum"]:
+            raise ValueError("taskNum подтверждения не совпадает с выполняемой задачей")
+        if self.current_step not in self._task_def()["approval_steps"]:
+            raise ValueError(f"Шаг {self.current_step} не требует подтверждения оператора")
+        self._approval.set()
+
     # --- фоновые циклы задачи ---
     async def _run_steps(self) -> None:
-        """Переход по шагам последовательности варианта с интервалом STEP_INTERVAL_SEC.
+        """Переход по шагам последовательности задачи с интервалом STEP_INTERVAL_SEC.
 
         В паузе (freeze — команда pause ровера) отсчёт интервала стоит:
-        после снятия паузы переход продолжается с места остановки.
+        после снятия паузы переход продолжается с места остановки. На шагах
+        задачи 3, требующих подтверждения оператора (3, 5, 10, 12), переход
+        к следующему шагу стоит до команды setTask с флагом approved.
         """
         try:
             for step in self.variant["sequence"][1:]:
                 await self._wait_run(STEP_INTERVAL_SEC)
                 self._apply_step(step)
+                # шаг задачи 3, требующий подтверждения: ждём оператора
+                if not self.finished and step in self._task_def()["approval_steps"]:
+                    await self._wait_approval()
         except asyncio.CancelledError:
             pass
+
+    async def _wait_approval(self) -> None:
+        """Ожидание подтверждения оператора текущего шага (флаг approved).
+
+        Событие сбрасывается перед ожиданием: подтверждение, присланное
+        после пуша шага, не теряется. Пауза ровера (freeze) на само
+        ожидание не влияет — остановленный ровер не переходит по шагам,
+        а подтверждённый шаг срабатывает через STEP_INTERVAL_SEC уже
+        после снятия паузы (отсчёт стоит в _wait_run). Снятие задачи
+        (finish) отменяет ожидание вместе с фоновым циклом шагов.
+        """
+        self._approval.clear()
+        await self._approval.wait()
 
     def _apply_step(self, step: int) -> None:
         """Устанавливает шаг задачи и обновляет результат взвешивания.
 
-        На шаге взвешивания WEIGHT_STEP (если он есть в последовательности
-        варианта) груз взвешен на весах АСС: weightedLoad равен весу груза
-        из taskInputPayload, а для варианта 3 — отличается от заявленного
-        (WEIGHT_DIFF_FACTOR от заявленного, в допустимых пределах). Вариант
-        2 не проходит взвешивание — weightedLoad остаётся null. Финальный
-        шаг помечает задачу оконченной; после пуша финального снапшота
-        задача удаляется из списка и подписчикам автоматически рассылается
-        снапшот как при команде getStatus ("tasks": []) — то же, что при
-        ручном снятии (stop_task). На шаге ошибки варианта вслед за
-        снапшотом в сокет выдаётся сообщение error. Изменения рассылаются
-        подписчикам.
+        Шаги, финальный шаг и таблицы полей ровера берутся из определения
+        выполняемой задачи (TASKS). На шаге взвешивания WEIGHT_STEP задачи 1
+        (если он есть в последовательности варианта) груз взвешен на весах
+        АСС: weightedLoad равен весу груза из taskInputPayload, а для
+        варианта 3 — отличается от заявленного (WEIGHT_DIFF_FACTOR от
+        заявленного, в допустимых пределах). Вариант 2 не проходит
+        взвешивание — weightedLoad остаётся null (задача 3 взвешивания не
+        содержит). Финальный шаг помечает задачу оконченной; после пуша
+        финального снапшота задача удаляется из списка и подписчикам
+        автоматически рассылается снапшот как при команде getStatus
+        ("tasks": []) — то же, что при ручном снятии (stop_task). На шаге
+        ошибки варианта вслед за снапшотом в сокет выдаётся сообщение
+        error. Изменения рассылаются подписчикам.
         """
+        task_def = self._task_def()
         self.current_step = step
-        if step == WEIGHT_STEP:
+        # взвешивание — только в задаче приёма груза (весы АСС)
+        if task_def["weight_step"] is not None and step == task_def["weight_step"]:
             if self.variant["weighted_differs"]:
                 self.weighted_load = round(self.task_input["cargoWeight"] * WEIGHT_DIFF_FACTOR, 1)
             else:
                 self.weighted_load = self.task_input["cargoWeight"]
-        self.finished = step == FINAL_STEP
+        self.finished = step == task_def["final_step"]
         self._sync_rover()
         self._notify()
         # выдача сообщения об ошибке варианта в сокет на шаге ошибки
