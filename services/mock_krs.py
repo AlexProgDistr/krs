@@ -34,7 +34,9 @@ setTask с флагом approved и совпадающими с задачей t
 ошибка. Ветка на шаге 7 зависит от CargoPresent: 0 — шаги 8-14
 пропускаются (за шагом 7 следует шаг 15), 1 — полная последовательность.
 Вариантов и ошибок у задачи 3 нет; поля weightedLoad в taskProgress нет —
-оно присутствует только в задаче приёма груза.
+оно присутствует только в задаче приёма груза. Поле Refueling в payload
+постановки необязательное: при отсутствии берётся значение по умолчанию
+REFUELING_DEFAULT (1 — с дозаправкой), реакции на отсутствие поля нет.
 
 Статус роверов хранится в их заглушках (services/mock_rover.py): заглушка
 КРС — единственный инициатор задачных полей ровера (navigation, lift,
@@ -188,6 +190,9 @@ FINAL_STEP_3 = 16
 # Шаги задачи 3, требующие подтверждения оператора: переход к следующему
 # шагу стоит, пока по setTask не придёт подтверждение (флаг approved)
 APPROVAL_STEPS_3 = (3, 5, 10, 12)
+# Refueling в payload постановки задачи 3 — поле необязательное:
+# при отсутствии берётся значение по умолчанию (1 — с дозаправкой)
+REFUELING_DEFAULT = 1
 
 # Последовательности шагов задачи 3: на шаге 7 ветка по CargoPresent —
 # без полезной нагрузки (0) шаги 8-14 пропускаются (за шагом 7 — шаг 15)
@@ -426,9 +431,10 @@ class FakeKrsClient:
 
         :param payload: taskInputPayload — поля постановки задачи 1
                         (task_id, taskNum, basket_id, cargoWeight) или
-                        задачи 3 (task_id, taskNum, VPP_id, Refueling,
-                        CargoPresent, basket_id); либо объект с флагом
-                        finish (снятие) или approved (подтверждение шага)
+                        задачи 3 (task_id, taskNum, VPP_id, Refueling
+                        (необязательное), CargoPresent, basket_id);
+                        либо объект с флагом finish (снятие) или approved
+                        (подтверждение шага)
         :raises ValueError: невалидный payload или задача уже выполняется
         """
         # команда остановки: флаг finish не требует полей постановки задачи
@@ -540,6 +546,11 @@ class FakeKrsClient:
         """Проверка taskInputPayload задачи 3 «Подготовка БВС к вылету»
         (llm/info_krs_task3.md).
 
+        Поле Refueling необязательное: при отсутствии берётся значение
+        по умолчанию REFUELING_DEFAULT (1 — с дозаправкой) и реакции на
+        отсутствие поля нет; ограничение «CargoPresent всегда 0, если
+        Refueling = 0» проверяется по итоговому значению.
+
         :raises ValueError: отсутствует поле, неверный тип или значение
         """
         if not isinstance(payload, dict):
@@ -548,7 +559,7 @@ class FakeKrsClient:
             task_id = str(payload["task_id"])
             task_num = int(payload["taskNum"])
             vpp_id = int(payload["VPP_id"])
-            refueling = int(payload["Refueling"])
+            refueling = int(payload.get("Refueling", REFUELING_DEFAULT))
             cargo_present = int(payload["CargoPresent"])
             basket_id = str(payload["basket_id"])
         except KeyError as ex:

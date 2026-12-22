@@ -44,6 +44,9 @@ taskAlarms и faults всегда пусты. Заряд батареи R001 —
 9. снятие на шаге 3       -> во время ожидания подтверждения finish:
                             tasks [], ровер idle, повторный finish — no-op,
                             тишина (шаги и заряд остановлены), getStatus жив
+10. без Refueling         -> постановка без поля Refueling: ошибки нет,
+                            задача ставится (шаг 0), в taskInput эха поле
+                            заполнено значением по умолчанию (1)
 """
 
 import asyncio
@@ -74,6 +77,12 @@ TASK_PAYLOAD = {
     "CargoPresent": 1,
     "basket_id": "А-222",
 }
+
+# Постановка без необязательного поля Refueling (сценарий 10) и ожидаемый
+# taskInput эха: отсутствующее поле заполнено значением по умолчанию (1)
+TASK_PAYLOAD_NO_REFUELING = {key: value for key, value in TASK_PAYLOAD.items()
+                            if key != "Refueling"}
+TASK_PAYLOAD_NO_REFUELING_ECHO = dict(TASK_PAYLOAD_NO_REFUELING, Refueling=1)
 
 # Последовательности шагов задачи 3: CargoPresent = 1 — полная,
 # CargoPresent = 0 — шаги 8-14 пропускаются (за шагом 7 — шаг 15)
@@ -554,6 +563,21 @@ async def main() -> None:
         await ws.send(json.dumps({"getStatus": 0}))
         msg = await recv_snapshot(ws, 5)
         check("getStatus после снятия: tasks []", msg.get("tasks") == [], msg.get("tasks"))
+
+        # 10. Постановка без необязательного поля Refueling
+        print("\n10) setTask без Refueling: поле необязательное, ошибки нет")
+        payload = TASK_PAYLOAD_NO_REFUELING
+        await ws.send(json.dumps({"setTask": payload}))
+        msg = await recv_snapshot(ws, 5)
+        check_task3_state("шаг 0 без Refueling в payload: задача поставлена",
+                          msg, 0, busy=True, charge=CHARGE_FULL,
+                          payload=TASK_PAYLOAD_NO_REFUELING_ECHO)
+        # снимаем задачу, чтобы вернуть заглушку в исходное состояние
+        await ws.send(json.dumps({"setTask": {
+            "task_id": payload["task_id"], "taskNum": 3, "finish": True}}))
+        msg = await recv_snapshot(ws, 5)
+        check("снятие после постановки без Refueling: tasks []",
+              msg.get("tasks") == [], msg.get("tasks"))
 
     # Итог: нарушения инвариантов во всех сообщениях теста
     print("\nИнварианты протокола во всех сообщениях теста")
