@@ -21,11 +21,13 @@
   допуска — шаги 0-1-2-3-4-6-7-8-9-14, без ошибок;
 - вариант 2 (task_id "02"): ровер не смог поднять груз — шаги
   0-1-2-3-5-13-14, после шага 5 в сокет выдаётся сообщение error;
-- вариант 3 (task_id "03"): вес на весах в допуске, но отличается от
-  заявленного — шаги как в варианте 1, после шага 8 сообщение error,
-  weightedLoad != cargoWeight;
-- вариант 4 (task_id "04"): центр масс груза не в норме — шаги
-  0-1-2-3-4-6-7-10-11-12-13-14, после шага 10 сообщение error.
+- вариант 3 (task_id "03"): тяжёлый груз — вес на весах вне допустимых
+  пределов (более 150 кг): шаги 0-1-2-3-4-6-7-10-11-12-13-14 (аварийная
+  ветка, как у варианта 4), после шага 10 сообщение error, weightedLoad —
+  фактический вес вне допуска;
+- вариант 4 (task_id "04"): развесовка (центр масс) груза не в норме —
+  шаги 0-1-2-3-4-6-7-10-11-12-13-14, после шага 10 сообщение error
+  «Ошибка центра масс».
 Аварии задачи (taskAlarms) и роверов (faults) не имитируются: ошибки
 вариантов выдаются только сообщением error в сокет.
 
@@ -118,34 +120,39 @@ FINAL_STEP = 14
 # Последовательности шагов задачи 1 по вариантам (llm/info_krs_task1_mod.md)
 SEQUENCE_OK: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 7, 8, 9, 14)
 SEQUENCE_LIFT_FAIL: tuple[int, ...] = (0, 1, 2, 3, 5, 13, 14)
-SEQUENCE_WEIGHT_DIFF: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 7, 8, 9, 14)
+# Вариант 3 «Тяжёлый груз» и вариант 4 «Развесовка груза не та» идут по
+# одинаковой аварийной ветке 10-11-12-13-14 (различие вариантов — текст
+# ошибки и weightedLoad)
+SEQUENCE_HEAVY: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 7, 10, 11, 12, 13, 14)
 SEQUENCE_COM_FAIL: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 7, 10, 11, 12, 13, 14)
 
 # Параметры вариантов задачи 1: выбираются по полю task_id постановки.
 # error_step — шаг, после которого в сокет выдаётся сообщение error
-# (None — ошибок нет); weighted_differs — отличается ли вес на весах
-# от заявленного (вариант 3)
+# (None — ошибок нет); weighted_heavy — показывает ли вес на весах
+# фактический вес груза вне допустимых пределов (вариант 3 «Тяжёлый груз»)
 KRS_VARIANTS: dict[str, dict] = {
     # вариант 1: вес и центр масс груза в допуске, ветки ошибок не проходят
     "01": {"sequence": SEQUENCE_OK, "error_step": None, "error_text": None,
-           "weighted_differs": False},
+           "weighted_heavy": False},
     # вариант 2: ровер не смог поднять груз
     "02": {"sequence": SEQUENCE_LIFT_FAIL, "error_step": 5,
-           "error_text": "Ровер не смог поднять груз", "weighted_differs": False},
-    # вариант 3: вес в допуске, но отличается от заявленного
-    "03": {"sequence": SEQUENCE_WEIGHT_DIFF, "error_step": 8,
-           "error_text": "Вес груза отличается от заявленного", "weighted_differs": True},
-    # вариант 4: центр масс груза не в норме
+           "error_text": "Ровер не смог поднять груз", "weighted_heavy": False},
+    # вариант 3 «Тяжёлый груз»: вес на весах вне допуска (более 150 кг) —
+    # аварийная ветка, как у варианта 4
+    "03": {"sequence": SEQUENCE_HEAVY, "error_step": 10,
+           "error_text": "Тяжёлый груз", "weighted_heavy": True},
+    # вариант 4: развесовка (центр масс) груза не в норме
     "04": {"sequence": SEQUENCE_COM_FAIL, "error_step": 10,
-           "error_text": "Центр масс груза не в допустимых пределах", "weighted_differs": False},
+           "error_text": "Ошибка центра масс", "weighted_heavy": False},
 }
 # Вариант по умолчанию для task_id вне KRS_VARIANTS (например, "uuid-12"):
 # поведение как у варианта 1
 VARIANT_DEFAULT: dict = KRS_VARIANTS["01"]
 
-# Коэффициент веса на весах для варианта 3: вес в допустимых пределах
-# (0-150 кг), но отличается от заявленного (90% заявленного)
-WEIGHT_DIFF_FACTOR = 0.9
+# Превышение фактического веса над пределом для варианта 3 «Тяжёлый
+# груз»: весы показывают фактический вес груза вне допустимых
+# пределов (более 150 кг)
+WEIGHT_HEAVY_OVER = 10.0
 
 # Ровер, исполняющий задачи 1/3/4
 ROVER_TASK = "R001"
@@ -174,20 +181,21 @@ CHARGE_FULL = 100
 CARGO_WEIGHT_MIN = 0.0
 CARGO_WEIGHT_MAX = 150.0
 
-# Описание шагов задачи 1 (llm/info_krs.md); шаги 5 и 10-13 — аварийные
-# ветки, заглушкой не исполняются
+# Описание шагов задачи 1 (llm/info_krs.md; тексты шагов 4, 5, 7, 8, 9 —
+# по таблице llm/info_krs_task1.md); шаги 5 и 10-13 — аварийные ветки
+# (исполняются в вариантах 2 и 4)
 STEP_DESC: dict[int, str] = {
     0: "Ожидание начала выполнения задачи. Контрольная проверка систем, выбор ровера и т.п.",
     1: "Перемещение ровера в зону погрузки (ПВХ)",
     2: "Ровер в зоне погрузки. Поиск корзины",
     3: "Корзина найдена. Взятие груза и оценка веса",
-    4: "Вес груза в норме. Перемещение ровера с грузом в АСС",
+    4: "Вес груза в норме. Перемещение ровера с грузом в АСС далее шаг 6. Если не в норме то шаг 5",
     5: "Вес груза слишком большой. Формирование сообщения об ошибке и передача его в СВП. "
-       "Оставление груза на ПВХ. Перемещение ровера без груза в АСС",
+       "Оставление груза на ПВХ. Перемещение ровера без груза в АСС. Далее шаг 13",
     6: "Груз привезён в АСС. Установка груза на весы",
-    7: "Взвешивание и проверка развесовки",
-    8: "Вес и центр масс груза в допустимых пределах. Помещение груза в ячейку хранения",
-    9: "Ровер в АСС. Груз принят",
+    7: "Взвешивание и проверка развесовки. Если груз и развесовка в норме то далее шаг 8 иначе шаг 10.",
+    8: "Вес и центр масс груза в допустимых пределах. Помещение груза в ячейку хранения.",
+    9: "Ровер в АСС. Груз принят. Далее шаг 14.",
     10: "Вес или центр масс груза не в допустимых пределах. Формирование сообщения об ошибке "
         "и передача его в СВП. Перемещение груза на площадку временного хранения (ПВХ)",
     11: "Разгрузка на площадку временного хранения (ПВХ)",
@@ -819,7 +827,7 @@ class FakeKrsClient:
             else:
                 sequence = SEQUENCE_3_NO_CARGO
             self.variant = {"sequence": sequence, "error_step": None,
-                           "error_text": None, "weighted_differs": False}
+                           "error_text": None, "weighted_heavy": False}
         elif isinstance(payload, dict) and payload.get("taskNum") == TASK_NUM_UAV_RECEIVE:
             self.task_input = self._validate_payload_uav_receive(payload)
             # последовательность собирается по веткам протокола:
@@ -827,7 +835,7 @@ class FakeKrsClient:
             self.variant = {"sequence": self._build_sequence_uav_receive(
                 self.task_input["CargoFromBVS"], self.task_input["Refueling"],
                 self.task_input["CargoPresent"]),
-                "error_step": None, "error_text": None, "weighted_differs": False}
+                "error_step": None, "error_text": None, "weighted_heavy": False}
         elif isinstance(payload, dict) and payload.get("taskNum") == TASK_NUM_CLEANUP:
             self.task_input = self._validate_payload_cleanup(payload)
             # задача 5: шаг 2 проходит по одному разу на каждую зону списка
@@ -835,7 +843,7 @@ class FakeKrsClient:
             # базу (шаги 3-4)
             self.variant = {"sequence": (0, 1) + (CLEAN_STEP_5,) * len(self.task_input["zones"])
                             + (3, FINAL_STEP_5),
-                            "error_step": None, "error_text": None, "weighted_differs": False}
+                            "error_step": None, "error_text": None, "weighted_heavy": False}
         else:
             self.task_input = self._validate_payload(payload)
             # вариант последовательности шагов задачи 1 выбирается по task_id
@@ -1218,8 +1226,9 @@ class FakeKrsClient:
         выполняемой задачи (TASKS). На шаге взвешивания WEIGHT_STEP задачи 1
         (если он есть в последовательности варианта) груз взвешен на весах
         АСС: weightedLoad равен весу груза из taskInputPayload, а для
-        варианта 3 — отличается от заявленного (WEIGHT_DIFF_FACTOR от
-        заявленного, в допустимых пределах). Вариант 2 не проходит
+        варианта 3 «Тяжёлый груз» — фактическому весу вне допустимых
+        пределов (более 150 кг: CARGO_WEIGHT_MAX + WEIGHT_HEAVY_OVER).
+        Вариант 2 не проходит
         взвешивание — weightedLoad остаётся null (задача 3 взвешивания не
         содержит). Финальный шаг помечает задачу оконченной (ровер
         переходит в idle, шаги и расход заряда останавливаются), но сама
@@ -1238,8 +1247,10 @@ class FakeKrsClient:
             self.cleanup_pass += 1
         # взвешивание — только в задаче приёма груза (весы АСС)
         if task_def["weight_step"] is not None and step == task_def["weight_step"]:
-            if self.variant["weighted_differs"]:
-                self.weighted_load = round(self.task_input["cargoWeight"] * WEIGHT_DIFF_FACTOR, 1)
+            if self.variant["weighted_heavy"]:
+                # вариант 3 «Тяжёлый груз»: весы показывают фактический
+                # вес груза вне допустимых пределов (более 150 кг)
+                self.weighted_load = round(CARGO_WEIGHT_MAX + WEIGHT_HEAVY_OVER, 1)
             else:
                 self.weighted_load = self.task_input["cargoWeight"]
         self.finished = step == task_def["final_step"]
