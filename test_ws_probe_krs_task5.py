@@ -6,7 +6,7 @@ llm/info_krs_task5.md).
 полный снапшот ответа getStatus {"tasks": [...], "rovers": [...]} (не
 накопительный словарь, как в gates/light/conditioning). Заглушка КРС
 (services/mock_krs.py) имитирует по llm/info_krs_task5.md задачу 5 для
-ровера R001: шаги 0-4 (totalSteps 5); шаг 2 «Выполняется очистка
+ровера очистки R002: шаги 0-4 (totalSteps 5); шаг 2 «Выполняется очистка
 территории» проходит по одному разу на каждую зону из списка zones
 постановки — на обработку одной зоны закладывается
 ZONE_CLEAN_INTERVAL_SEC (12 с). navigation ровера на шаге 2 — номер
@@ -18,14 +18,14 @@ lift и loaded всегда 0 (поля lift в taskProgress нет). В taskPro
 task_id в payload необязательный (в примерах протокола отсутствует):
 при постановке без него task_id ровера — null, taskInput возвращается
 как есть. Вариантов, ошибок, взвешивания и подтверждений оператора нет;
-taskAlarms и faults всегда пусты. Заряд батареи R001 — 100% в начале
+taskAlarms и faults всегда пусты. Заряд батареи R002 — 100% в начале
 задачи и -1% каждые CHARGE_INTERVAL_SEC (20 с) до её окончания.
 Завершённая задача остаётся в списке: снапшот "tasks": [] автоматически
 не приходит — только по снятию командой finish.
 
 ВНИМАНИЕ: тест меняет глобальное состояние заглушки (KRS_MOCK переживает
 переподключения): сценарии 3-5 выполняют задачи и к концу теста заряд
-ровера R001 меньше 100. Каждый прогон — против свежезапущенного сервера.
+ровера R002 меньше 100. Каждый прогон — против свежезапущенного сервера.
 
 Сценарии (llm/info_krs_task5.md):
 1. getStatus:0         -> стартовый снапшот: tasks пуст, роверы R001/R002
@@ -42,7 +42,7 @@ taskAlarms и faults всегда пусты. Заряд батареи R001 —
                           «выполнено» по проходам, после шага 2 все зоны
                           списка выполнены; интервал переходов и очистки
                           зоны ~12 с; заряд 100 -> далее только -1 каждые
-                          20 с; R002 не меняется; после финала задача
+                          20 с; R001 не меняется; после финала задача
                           остаётся в списке (авто-снапшота нет),
                           повторная постановка отклоняется; finish ->
                           tasks [] и окно тишины
@@ -71,9 +71,9 @@ FINAL_STEP = 4               # «Ровер в МХЗ ворота 2. Очист
 CLEAN_STEP = 2               # шаг очистки: по одному проходу на каждую зону
 CHARGE_FULL = 100            # заряд в начале задачи, %
 
-# Ровер, исполняющий задачу, и свободный ровер
-ROVER_TASK = "R001"
-ROVER_IDLE = "R002"
+# Ровер, исполняющий задачу 5 (ровер очистки), и свободный ровер
+ROVER_TASK = "R002"
+ROVER_IDLE = "R001"
 
 # Полный каталог зон очистки (7 зон протокола)
 ALL_ZONES = (3, 4, 9, 26, 27, 28, 29)
@@ -180,7 +180,7 @@ def zones_catalog(task_zones: list[int], step: int | None,
 
 def expected_navigation(task_zones: list[int], step: int | None,
                          passes: int) -> int:
-    """Ожидаемый navigation ровера R001 на шаге задачи 5.
+    """Ожидаемый navigation ровера-исполнителя (R002) на шаге задачи 5.
 
     На шаге 2 — номер текущей зоны очистки (зона с индексом passes - 1),
     на остальных шагах — 6 (база МХЗ ворота 2).
@@ -199,7 +199,7 @@ def check_invariants(msg: dict) -> None:
     """Проверяет инварианты протокола КРС в одном снапшоте задачи 5.
 
     Аварий не бывает: taskAlarms и faults пусты, роверы исправны, заряд
-    в 0-100%. Свободный ровер R002 не задействован: idle, заряд 100,
+    в 0-100%. Свободный ровер R001 не задействован: idle, заряд 100,
     находится в АСС. В taskProgress задачи 5 нет полей weightedLoad и
     lift, totalSteps = 5, currentStep в 0-4.
     """
@@ -239,14 +239,14 @@ def check_invariants(msg: dict) -> None:
         charge = status.get("charge")
         if not (isinstance(charge, int) and 0 <= charge <= 100):
             violations.append(f"у {rover_id} charge вне 0-100: {charge}")
-    # свободный ровер R002 не задействован задачей
+    # свободный ровер R001 не задействован задачей
     try:
         idle_status = rover_status(msg, ROVER_IDLE)
     except KeyError:
         return
     if (idle_status.get("charge") != CHARGE_FULL or idle_status.get("state") != "idle"
             or idle_status.get("navigation") != 7 or idle_status.get("task_id") is not None):
-        violations.append(f"R002 изменился (должен быть idle в АСС с зарядом 100): {idle_status}")
+        violations.append(f"{ROVER_IDLE} изменился (должен быть idle в АСС с зарядом 100): {idle_status}")
 
 
 async def recv_snapshot(ws: websockets.ClientConnection, timeout: float) -> dict:
@@ -302,10 +302,10 @@ def check_task5_state(desc: str, msg: dict, step: int, busy: bool,
     :param desc:    описание проверки
     :param msg:     снапшот ответа getStatus
     :param step:    ожидаемый шаг задачи
-    :param busy:    ожидаемый state ровера R001 (True — busy, False — idle)
+    :param busy:    ожидаемый state ровера-исполнителя (True — busy, False — idle)
     :param payload: ожидаемый taskInputPayload постановки
     :param passes:  сколько раз применён шаг 2 (индекс текущей зоны = passes - 1)
-    :param charge:  ожидаемый заряд R001 (None — не проверять)
+    :param charge:  ожидаемый заряд ровера-исполнителя (None — не проверять)
     """
     problems: list[str] = []
     task_zones = payload["zones"]
@@ -332,7 +332,7 @@ def check_task5_state(desc: str, msg: dict, step: int, busy: bool,
         task_input = msg.get("tasks", [{}])[0].get("taskInput")
         if task_input != payload:
             problems.append(f"taskInput: {task_input}")
-    # ровер R001: навигация по шагу/проходу, рохля опущена, пустой
+    # ровер-исполнитель: навигация по шагу/проходу, рохля опущена, пустой
     try:
         status = rover_status(msg, ROVER_TASK)
     except KeyError as ex:
@@ -341,18 +341,18 @@ def check_task5_state(desc: str, msg: dict, step: int, busy: bool,
     navigation = expected_navigation(task_zones, step, passes)
     for key, value in (("navigation", navigation), ("lift", 0), ("loaded", 0)):
         if status.get(key) != value:
-            problems.append(f"{key} у R001: {status.get(key)} (ожидалось {value})")
+            problems.append(f"{key} у {ROVER_TASK}: {status.get(key)} (ожидалось {value})")
     if status.get("state") != ("busy" if busy else "idle"):
-        problems.append(f"state у R001: {status.get('state')}")
+        problems.append(f"state у {ROVER_TASK}: {status.get('state')}")
     if busy:
         # task_id необязательный: null, если в постановке его нет
         if (status.get("task_id") != payload.get("task_id")
                 or status.get("taskNum") != payload["taskNum"]):
-            problems.append(f"задача у R001: {status.get('task_id')}, {status.get('taskNum')}")
+            problems.append(f"задача у {ROVER_TASK}: {status.get('task_id')}, {status.get('taskNum')}")
     elif status.get("task_id") is not None or status.get("taskNum") != 0:
-        problems.append(f"задача у R001 не сброшена: {status.get('task_id')}, {status.get('taskNum')}")
+        problems.append(f"задача у {ROVER_TASK} не сброшена: {status.get('task_id')}, {status.get('taskNum')}")
     if charge is not None and status.get("charge") != charge:
-        problems.append(f"charge у R001: {status.get('charge')} (ожидалось {charge})")
+        problems.append(f"charge у {ROVER_TASK}: {status.get('charge')} (ожидалось {charge})")
     check(desc, not problems, problems if problems else "все поля соответствуют шагу")
 
 
@@ -372,7 +372,7 @@ async def run_task5_cycle(ws: websockets.ClientConnection, payload: dict,
     :param ws:       открытое websocket-соединение
     :param payload:  taskInputPayload постановки
     :param sequence: ожидаемая последовательность шагов (с повторами шага 2)
-    :return:         ход заряда R001 (список значений по сообщениям)
+    :return:         ход заряда ровера-исполнителя (список значений по сообщениям)
     """
     task_zones = payload["zones"]
     # ожидаемые состояния (шаг, navigation) по позициям sequence и счётчик
@@ -589,7 +589,7 @@ async def main() -> None:
     if violations:
         print(f"[FAIL] нарушения: {violations}")
     else:
-        print("[OK] нарушений нет: аварий не было, R002 не менялся, "
+        print("[OK] нарушений нет: аварий не было, R001 не менялся, "
               "шаги, зоны, заряд и снятие соответствуют протоколу")
 
     print("\nТест завершён")

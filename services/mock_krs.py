@@ -56,7 +56,8 @@ VPPout_id должно быть "FF" (взлёт не производится),
 при CargoPresent = 0. Вариантов, ошибок и взвешивания нет.
 
 Имитируется задача 5 «Проведение очистки территории»
-(llm/info_krs_task5.md): шаги 0-4 (totalSteps 5) для ровера очистки.
+(llm/info_krs_task5.md): шаги 0-4 (totalSteps 5) для ровера очистки R002
+(ROVER_CLEANUP) — задачи 1/3/4 исполняет R001, задачу 5 — R002.
 Шаг 2 «Выполняется очистка территории» проходит по одному разу на каждую
 зону из списка zones payload — на обработку одной зоны закладывается
 ZONE_CLEAN_INTERVAL_SEC (12 с): navigation ровера принимает номер текущей
@@ -86,8 +87,9 @@ loaded, state, task_id, taskNum, charge) — при каждом событии 
 "tasks": [] (ровер idle). Снятие при отсутствии задачи в списке —
 молчаливый no-op без ошибки.
 
-Во время выполнения задачи заряд батареи ровера R001 уменьшается на 1%
-каждые CHARGE_INTERVAL_SEC; в начале задачи заряд всегда 100%.
+Во время выполнения задачи заряд батареи ровера-исполнителя (задачи 1/3/4 —
+R001, задача 5 — R002) уменьшается на 1% каждые CHARGE_INTERVAL_SEC; в
+начале задачи заряд всегда 100%.
 
 При изменении любого поля заглушка кладёт снапшот в очередь каждого
 подписчика (соединения) — сервер пушит ответ getStatus клиенту. Экземпляр
@@ -145,8 +147,10 @@ VARIANT_DEFAULT: dict = KRS_VARIANTS["01"]
 # (0-150 кг), но отличается от заявленного (90% заявленного)
 WEIGHT_DIFF_FACTOR = 0.9
 
-# Ровер, исполняющий задачу
+# Ровер, исполняющий задачи 1/3/4
 ROVER_TASK = "R001"
+# Ровер очистки — исполняет задачу 5 «Проведение очистки территории»
+ROVER_CLEANUP = "R002"
 
 # Период опроса флага паузы (freeze) в циклах ожидания, с
 FREEZE_POLL_SEC = 0.2
@@ -520,6 +524,11 @@ class FakeKrsClient:
         # сколько раз применён шаг 2 задачи 5 (сколько зон очистки начато);
         # зона с индексом cleanup_pass - 1 очищается, зоны до неё — выполнены
         self.cleanup_pass: int = 0
+        # id ровера-исполнителя текущей/последней задачи (задачи 1/3/4 — R001,
+        # задача 5 — ровер очистки R002): определяется один раз при постановке
+        # (_exec_rover) и используется до следующей постановки — при снятии
+        # статус сбрасывается именно у исполнителя, а не у фолбэка
+        self.exec_rover_id: str = ROVER_TASK
         self.finished: bool = True                # задача не выполняется
         self._rovers: dict[str, FakeRover] = rovers  # заглушки роверов (единое состояние)
         self._frozen: bool = False                    # пауза ровера: шаги и заряд заморожены
@@ -697,6 +706,21 @@ class FakeKrsClient:
             catalog.append({"zone": zone, "status": status})
         return catalog
 
+    def _exec_rover(self) -> str:
+        """id ровера, исполняющего ставящуюся задачу.
+
+        Задачу 5 «Проведение очистки территории» исполняет ровер очистки
+        R002 (ROVER_CLEANUP), задачи 1/3/4 — R001 (ROVER_TASK). Вызывается
+        один раз при постановке (task_input уже назначен), результат
+        хранится в exec_rover_id до следующей постановки: снятие задачи
+        сбрасывает статус именно у исполнителя.
+
+        :return: id ровера — исполнителя задачи
+        """
+        if self.task_input is not None and self.task_input.get("taskNum") == TASK_NUM_CLEANUP:
+            return ROVER_CLEANUP
+        return ROVER_TASK
+
     def _sync_rover(self) -> None:
         """Синхронизирует статус ровера, исполняющего задачу, с её состоянием.
 
@@ -707,7 +731,7 @@ class FakeKrsClient:
         рассылкой снапшотов: ровер сам пушит изменение своим подписчикам,
         снапшот КРС читает тот же объект (единое состояние роверов).
         """
-        rover = self._rovers[ROVER_TASK]
+        rover = self._rovers[self.exec_rover_id]
         if self.current_step is not None:
             navigation, lift, loaded = self._task_def()["step_rover"][self.current_step]
         else:
@@ -727,7 +751,8 @@ class FakeKrsClient:
     def start_task(self, payload: dict) -> None:
         """Постановка задачи 1 «Приём груза в АСС», задачи 3
         «Подготовка БВС к вылету», задачи 4 «Приём БВС» или задачи 5
-        «Проведение очистки территории» для ровера R001.
+        «Проведение очистки территории» для ровера-исполнителя:
+        задачи 1/3/4 — R001, задача 5 — ровер очистки R002.
 
         Если в payload присутствует истиный флаг finish, это команда
         снятия выполняемой задачи: валидация полей постановки не
@@ -818,11 +843,14 @@ class FakeKrsClient:
         self.current_step = self.variant["sequence"][0]
         self.weighted_load = None
         self.cleanup_pass = 0
+        # ровер-исполнитель фиксируется на время задачи (задача 5 — R002,
+        # задачи 1/3/4 — R001), чтобы снятие сбрасывало статус исполнителя
+        self.exec_rover_id = self._exec_rover()
         self.finished = False
         self._frozen = False
         self._approval.clear()
-        # в начале выполнения задачи заряд ровера всегда 100%
-        self._rovers[ROVER_TASK].apply_charge(CHARGE_FULL)
+        # в начале выполнения задачи заряд ровера-исполнителя всегда 100%
+        self._rovers[self.exec_rover_id].apply_charge(CHARGE_FULL)
         self._sync_rover()
         self._notify()
         self._steps_task = asyncio.create_task(self._run_steps())
@@ -1222,7 +1250,8 @@ class FakeKrsClient:
             self._notify_error(self.variant["error_text"])
 
     async def _run_charge(self) -> None:
-        """Уменьшает заряд батареи ровера R001 на 1% каждые CHARGE_INTERVAL_SEC.
+        """Уменьшает заряд батареи ровера-исполнителя на 1% каждые
+        CHARGE_INTERVAL_SEC (задача 5 — R002, задачи 1/3/4 — R001).
 
         Заряд уменьшается только до окончания выполнения задачи
         (финального шага) и не тикает в паузе (freeze — команда pause
@@ -1233,7 +1262,7 @@ class FakeKrsClient:
                 await self._wait_run(CHARGE_INTERVAL_SEC)
                 if self.finished:
                     break
-                rover = self._rovers[ROVER_TASK]
+                rover = self._rovers[self.exec_rover_id]
                 rover.apply_charge(rover.charge - 1)
                 self._notify()
         except asyncio.CancelledError:
@@ -1252,7 +1281,7 @@ class FakeKrsClient:
 
         :param rover_id: id ровера, приславшего команду pause
         """
-        if self._frozen or rover_id != ROVER_TASK or self.finished:
+        if self._frozen or rover_id != self.exec_rover_id or self.finished:
             return
         self._frozen = True
         self._notify()
@@ -1264,7 +1293,7 @@ class FakeKrsClient:
 
         :param rover_id: id ровера, приславшего команду continue
         """
-        if not self._frozen or rover_id != ROVER_TASK:
+        if not self._frozen or rover_id != self.exec_rover_id:
             return
         self._frozen = False
         self._notify()
