@@ -662,3 +662,6 @@
 2026-12-23 14:57:03 - krs_logger - [INFO] - 127.0.0.1:49899  WebSocket /api/v1/krs [подписка на состояние КРС]
 2026-12-23 15:03:07 - krs_logger - [INFO] - 127.0.0.1:50275  WebSocket /api/v1/krs [подключен]
 2026-12-23 15:03:07 - krs_logger - [ERROR] - 127.0.0.1:50275  WebSocket /api/v1/krs [отсутствует сообщение getStatus: 0]
+2026-12-23 16:35:29 - krs_logger - [INFO] - [приложение запущено]
+2026-12-23 16:35:52 - krs_logger - [INFO] - 127.0.0.1:54183  WebSocket /api/v1/krs [подключен]
+2026-12-23 16:35:52 - krs_logger - [INFO] - 127.0.0.1:54183  WebSocket /api/v1/krs [подписка на состояние КРС]

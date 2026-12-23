@@ -28,6 +28,8 @@
 - вариант 4 (task_id "04"): развесовка (центр масс) груза не в норме —
   шаги 0-1-2-3-4-6-7-10-11-12-13-14, после шага 10 сообщение error
   «Ошибка центра масс».
+Короткие формы task_id без ведущего нуля ("1"-"4") означают те же
+варианты, что и "01"-"04" (task1_variant).
 Аварии задачи (taskAlarms) и роверов (faults) не имитируются: ошибки
 вариантов выдаются только сообщением error в сокет.
 
@@ -148,6 +150,25 @@ KRS_VARIANTS: dict[str, dict] = {
 # Вариант по умолчанию для task_id вне KRS_VARIANTS (например, "uuid-12"):
 # поведение как у варианта 1
 VARIANT_DEFAULT: dict = KRS_VARIANTS["01"]
+
+
+def task1_variant(task_id: str) -> dict:
+    """Параметры варианта задачи 1 по task_id постановки.
+
+    Варианты различаются полем task_id (llm/info_krs_task1_mod.md):
+    "01"-"04"; короткие формы без ведущего нуля ("1"-"4") — те же
+    варианты. Любой другой task_id (например, "uuid-12") — поведение
+    варианта 1 (VARIANT_DEFAULT).
+
+    :param task_id: id задачи из taskInputPayload постановки
+    :return:        словарь параметров варианта (sequence/error_step/...)
+    """
+    if task_id in KRS_VARIANTS:
+        return KRS_VARIANTS[task_id]
+    if task_id.isdigit():
+        # короткая форма без ведущего нуля ("2" -> "02") — тот же вариант
+        return KRS_VARIANTS.get(task_id.zfill(2), VARIANT_DEFAULT)
+    return VARIANT_DEFAULT
 
 # Превышение фактического веса над пределом для варианта 3 «Тяжёлый
 # груз»: весы показывают фактический вес груза вне допустимых
@@ -847,7 +868,8 @@ class FakeKrsClient:
         else:
             self.task_input = self._validate_payload(payload)
             # вариант последовательности шагов задачи 1 выбирается по task_id
-            self.variant = KRS_VARIANTS.get(self.task_input["task_id"], VARIANT_DEFAULT)
+            # ("01"-"04" и короткие формы "1"-"4" — task1_variant)
+            self.variant = task1_variant(self.task_input["task_id"])
         self.current_step = self.variant["sequence"][0]
         self.weighted_load = None
         self.cleanup_pass = 0
