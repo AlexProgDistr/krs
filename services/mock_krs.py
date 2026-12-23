@@ -4,8 +4,9 @@
 заглушках, services/mock_rover.py) и обрабатывает команды протокола:
 - getStatus — снапшот: список задач (taskInput + taskProgress) и роверы;
 - setTask — постановка задачи 1 «Приём груза в АСС», задачи 3
-  «Подготовка БВС к вылету» (llm/info_krs_task3.md) или задачи 4
-  «Приём БВС» (llm/info_krs_task4.md); тем же флагом передаются команды
+  «Подготовка БВС к вылету» (llm/info_krs_task3.md), задачи 4
+  «Приём БВС» (llm/info_krs_task4.md) или задачи 5 «Проведение очистки
+  территории» (llm/info_krs_task5.md); тем же флагом передаются команды
   оператора: approved — подтверждение шага (задачи 3 и 4);
 - finish — флаг в taskInputPayload команды setTask: снятие задачи —
   единственный способ удалить её из списка (валидация полей постановки
@@ -54,6 +55,19 @@ Refueling = 1 — за шагом 12 идут шаги 18-20 (заправка �
 VPPout_id должно быть "FF" (взлёт не производится), basket_id — null
 при CargoPresent = 0. Вариантов, ошибок и взвешивания нет.
 
+Имитируется задача 5 «Проведение очистки территории»
+(llm/info_krs_task5.md): шаги 0-4 (totalSteps 5) для ровера очистки.
+Шаг 2 «Выполняется очистка территории» проходит по одному разу на каждую
+зону из списка zones payload — на обработку одной зоны закладывается
+ZONE_CLEAN_INTERVAL_SEC (12 с): navigation ровера принимает номер текущей
+зоны очистки, а в taskProgress поле zones — полный каталог из 7 зон
+(ALL_ZONES) со статусами 0-3 («не в очереди»/«в очереди»/«идёт
+очистка»/«выполнено»). На остальных шагах navigation — 6 (база МХЗ
+ворота 2), lift и loaded всегда 0. Вариантов, ошибок, взвешивания и
+подтверждений оператора нет; task_id в payload необязательный (в
+примерах протокола задачи 5 отсутствует): при постановке без него
+task_id ровера — null, taskInput возвращается клиенту как есть.
+
 Статус роверов хранится в их заглушках (services/mock_rover.py): заглушка
 КРС — единственный инициатор задачных полей ровера (navigation, lift,
 loaded, state, task_id, taskNum, charge) — при каждом событии задачи она
@@ -62,7 +76,8 @@ loaded, state, task_id, taskNum, charge) — при каждом событии 
 исполняющего задачу, замораживает прогресс шагов и расход заряда
 (отсчёт интервалов стоит), continue возобновляет с места остановки.
 
-Завершённая (финальный шаг: 14 — задача 1, 16 — задача 3) задача
+Завершённая (финальный шаг: 14 — задача 1, 16 — задача 3, 29 — задача 4,
+4 — задача 5) задача
 остаётся в списке: пуш финального шага — последнее сообщение,
 автоматический снапшот "tasks": [] не отправляется (шаги и расход
 заряда остановлены), повторная постановка отклоняется. Задача удаляется
@@ -385,6 +400,55 @@ STEP_ROVER_4: dict[int, tuple[int, int, int, int, str | None]] = {
 }
 
 
+# --- Задача 5 «Проведение очистки территории» (llm/info_krs_task5.md) ---
+
+# Номер задачи 5
+TASK_NUM_CLEANUP = 5
+# Общее количество шагов задачи 5 (шаги 0-4)
+TOTAL_STEPS_5 = 5
+# Финальный шаг задачи 5: задача окончена
+FINAL_STEP_5 = 4
+# Шаг очистки территории: проходит по одному разу на каждую зону из zones
+CLEAN_STEP_5 = 2
+# Время очистки одной зоны, с: каждый проход шага 2 длится STEP_INTERVAL_SEC
+ZONE_CLEAN_INTERVAL_SEC = STEP_INTERVAL_SEC
+# Полный каталог зон очистки (7 зон протокола): только эти зоны могут быть
+# указаны в списке zones постановки задачи 5
+ALL_ZONES: tuple[int, ...] = (3, 4, 9, 26, 27, 28, 29)
+# Статусы зон в taskProgress (llm/info_krs_task5.md)
+ZONE_NOT_QUEUED = 0  # зона не указана в списке zones постановки
+ZONE_QUEUED = 1     # указана, но ровер до неё ещё не доехал
+ZONE_CLEANING = 2   # ровер очищает зону
+ZONE_DONE = 3        # ровер очистил зону
+# navigation ровера очистки вне шага 2: база МХЗ ворота 2
+NAV_MHZ_GATE2 = 6
+
+# Описание шагов задачи 5 (llm/info_krs_task5.md)
+STEP_DESC_5: dict[int, str] = {
+    0: "Ожидание начала выполнения задачи. Контрольная проверка систем, выбор ровера и т.п.",
+    1: "Выезд ровера очистки с базы МХЗ ворота 2",
+    2: "Выполняется очистка территории. Если в объекте taskInputPayload в ключе zones "
+       "указано несколько зон очистки, то при завершении очистки одной зоны следует "
+       "перейти к очистке следующей до окончания списка зон очистки. После завершения "
+       "всего списка переход к шагу 3",
+    3: "Возврат ровера очистки в МХЗ ворота 2",
+    4: "Ровер в МХЗ ворота 2. Очистка завершена",
+}
+
+# Значения полей ровера (navigation, lift, loaded) по шагам задачи 5
+# (таблица «Значение полей на разных этапах (шагах) задачи»,
+# llm/info_krs_task5.md): на шаге 2 navigation — номер текущей зоны
+# очистки (подставляется заглушкой в _resolve_step_rover_5), на остальных
+# шагах — 6 (база МХЗ ворота 2); lift и loaded всегда 0
+STEP_ROVER_5: dict[int, tuple[int, int, int]] = {
+    0: (NAV_MHZ_GATE2, LIFT_DOWN, LOADED_EMPTY),
+    1: (NAV_MHZ_GATE2, LIFT_DOWN, LOADED_EMPTY),
+    2: (NAV_MHZ_GATE2, LIFT_DOWN, LOADED_EMPTY),  # navigation — текущая зона
+    3: (NAV_MHZ_GATE2, LIFT_DOWN, LOADED_EMPTY),
+    4: (NAV_MHZ_GATE2, LIFT_DOWN, LOADED_EMPTY),
+}
+
+
 # Определения задач, исполняемых заглушкой: поля taskProgress и ровера
 # вычисляются по таблицам выполняемой задачи (её taskNum)
 TASKS: dict[int, dict] = {
@@ -421,12 +485,26 @@ TASKS: dict[int, dict] = {
         "step_rover_vpp": STEP_ROVER_4,
         "approval_steps": APPROVAL_STEPS_4,
     },
+    # задача 5 «Проведение очистки территории»: без взвешивания и
+    # подтверждений оператора; шаг 2 проходит по одному разу на каждую
+    # зону списка zones — navigation и статусы зон вычисляются по счётчику
+    # проходов (step_rover_cleanup + _resolve_step_rover_5 / _cleanup_zones)
+    TASK_NUM_CLEANUP: {
+        "total_steps": TOTAL_STEPS_5,
+        "final_step": FINAL_STEP_5,
+        "weight_step": None,
+        "step_desc": STEP_DESC_5,
+        "step_rover": None,  # не используется: зависит от текущей зоны
+        "step_rover_cleanup": STEP_ROVER_5,
+        "approval_steps": (),
+    },
 }
 
 
 class FakeKrsClient:
     """Имитация КРС: задачи 1 «Приём груза в АСС», 3 «Подготовка БВС
-    к вылету» и 4 «Приём БВС», роверы R001/R002, пуши изменений."""
+    к вылету», 4 «Приём БВС» и 5 «Проведение очистки территории»,
+    роверы R001/R002, пуши изменений."""
 
     def __init__(self, rovers: dict[str, FakeRover]) -> None:
         """
@@ -439,6 +517,9 @@ class FakeKrsClient:
         self.variant: dict = VARIANT_DEFAULT       # параметры варианта задачи (по task_id)
         self.current_step: int | None = None       # текущий шаг задачи
         self.weighted_load: float | None = None   # результат взвешивания на весах
+        # сколько раз применён шаг 2 задачи 5 (сколько зон очистки начато);
+        # зона с индексом cleanup_pass - 1 очищается, зоны до неё — выполнены
+        self.cleanup_pass: int = 0
         self.finished: bool = True                # задача не выполняется
         self._rovers: dict[str, FakeRover] = rovers  # заглушки роверов (единое состояние)
         self._frozen: bool = False                    # пауза ровера: шаги и заряд заморожены
@@ -501,7 +582,9 @@ class FakeKrsClient:
         вызывается только пока задача поставлена (task_input не None).
         Для задачи 4 таблица полей ровера зависит от ВПП приёма и взлёта:
         конкретные значения navigation собираются по VPPin_id/VPPout_id
-        (пары «ВПП1 (ВПП2)» в STEP_ROVER_4).
+        (пары «ВПП1 (ВПП2)» в STEP_ROVER_4). Для задачи 5 navigation на
+        шаге 2 — номер текущей зоны очистки (по счётчику проходов
+        cleanup_pass).
 
         :return: словарь из TASKS для текущей задачи (с готовой таблицей
                  step_rover)
@@ -509,6 +592,8 @@ class FakeKrsClient:
         task_def = TASKS[self.task_input["taskNum"]]
         if "step_rover_vpp" in task_def:
             return dict(task_def, step_rover=self._resolve_step_rover_4())
+        if "step_rover_cleanup" in task_def:
+            return dict(task_def, step_rover=self._resolve_step_rover_5())
         return task_def
 
     def _resolve_step_rover_4(self) -> dict[int, tuple[int, int, int]]:
@@ -535,6 +620,27 @@ class FakeKrsClient:
             table[step] = (navigation, lift, loaded)
         return table
 
+    def _resolve_step_rover_5(self) -> dict[int, tuple[int, int, int]]:
+        """Таблица (navigation, lift, loaded) ровера задачи 5 очистки.
+
+        На шаге 2 navigation — номер текущей зоны очистки: зоны из списка
+        zones постановки обрабатываются последовательно, по одному
+        проходу шага 2 на зону (ZONE_CLEAN_INTERVAL_SEC на зону); текущая
+        зона — по счётчику проходов cleanup_pass. На остальных шагах
+        navigation — 6 (база МХЗ ворота 2), lift и loaded всегда 0
+        (таблица STEP_ROVER_5).
+
+        :return: словарь шаг -> (navigation, lift, loaded)
+        """
+        zones = self.task_input["zones"]
+        # индекс текущей зоны: на шаге 2 счётчик проходов уже не ноль
+        zone_index = min(self.cleanup_pass, len(zones)) - 1 if self.cleanup_pass else 0
+        table: dict[int, tuple[int, int, int]] = {}
+        for step, (_, lift, loaded) in STEP_ROVER_5.items():
+            navigation = zones[zone_index] if step == CLEAN_STEP_5 else NAV_MHZ_GATE2
+            table[step] = (navigation, lift, loaded)
+        return table
+
     def _task_progress(self) -> dict:
         """Элемент массива tasks: taskInput + taskProgress выполняемой/завершённой задачи."""
         task_def = self._task_def()
@@ -550,11 +656,46 @@ class FakeKrsClient:
         # (llm/info_krs_task3.md); в задаче 3 поля weightedLoad нет
         if task_def["weight_step"] is not None:
             task_progress["weightedLoad"] = self.weighted_load
-        task_progress["zones"] = [{"zone": 0, "status": 0}]
+        # зоны: у задачи 5 — полный каталог из 7 зон со статусами по ходу
+        # очистки (llm/info_krs_task5.md), у остальных задач — плейсхолдер
+        if self.task_input.get("taskNum") == TASK_NUM_CLEANUP:
+            task_progress["zones"] = self._cleanup_zones()
+        else:
+            task_progress["zones"] = [{"zone": 0, "status": 0}]
         # lift присутствует только на шагах, где ровер поднял рохлю
         if lift == LIFT_UP:
             task_progress["lift"] = lift
         return {"taskInput": dict(self.task_input), "taskProgress": task_progress}
+
+    def _cleanup_zones(self) -> list[dict]:
+        """Каталог статусов зон очистки задачи 5 для taskProgress.
+
+        Полный каталог из 7 зон протокола (ALL_ZONES): зоны вне списка
+        zones постановки — ZONE_NOT_QUEUED (0); на шагах до очистки зоны
+        из списка — ZONE_QUEUED (1); зона, которую ровер очищает на
+        текущем проходе шага 2, — ZONE_CLEANING (2); очищенные —
+        ZONE_DONE (3). После шага 2 (шаги 3-4) все зоны списка выполнены.
+
+        :return: список {"zone": <номер>, "status": <0-3>} по каталогу зон
+        """
+        zones = self.task_input["zones"]
+        # сколько зон полностью очищено к текущему моменту: на шаге 2
+        # текущая зона ещё очищается (не в числе выполненных)
+        done = self.cleanup_pass - (1 if self.current_step == CLEAN_STEP_5 else 0)
+        catalog: list[dict] = []
+        for zone in ALL_ZONES:
+            if zone not in zones:
+                status = ZONE_NOT_QUEUED
+            else:
+                index = zones.index(zone)
+                if index < done:
+                    status = ZONE_DONE
+                elif index == done and self.current_step == CLEAN_STEP_5:
+                    status = ZONE_CLEANING
+                else:
+                    status = ZONE_QUEUED
+            catalog.append({"zone": zone, "status": status})
+        return catalog
 
     def _sync_rover(self) -> None:
         """Синхронизирует статус ровера, исполняющего задачу, с её состоянием.
@@ -573,7 +714,9 @@ class FakeKrsClient:
             navigation, lift, loaded = NAV_ASS, LIFT_DOWN, LOADED_EMPTY
         busy = not self.finished
         rover.apply_task(
-            task_id=self.task_input["task_id"] if busy else None,
+            # task_id берётся через get: у задачи 5 поле необязательное
+            # (в примерах протокола отсутствует) — тогда ровер без задачи
+            task_id=self.task_input.get("task_id") if busy else None,
             task_num=self.task_input["taskNum"] if busy else 0,
             state="busy" if busy else "idle",
             navigation=navigation, lift=lift, loaded=loaded,
@@ -583,7 +726,8 @@ class FakeKrsClient:
     #     llm/info_krs_task4.md) ---
     def start_task(self, payload: dict) -> None:
         """Постановка задачи 1 «Приём груза в АСС», задачи 3
-        «Подготовка БВС к вылету» или задачи 4 «Приём БВС» для ровера R001.
+        «Подготовка БВС к вылету», задачи 4 «Приём БВС» или задачи 5
+        «Проведение очистки территории» для ровера R001.
 
         Если в payload присутствует истиный флаг finish, это команда
         снятия выполняемой задачи: валидация полей постановки не
@@ -606,7 +750,12 @@ class FakeKrsClient:
         (0 — шаги 21-27 пропускаются), иначе шаги 13-17 и сразу финальный
         шаг 29; подтверждения оператора — на шагах 2, 4, 6, 11, 13, 18,
         23, 25; навигация ровера на шагах 1-12 — по VPPin_id, на шагах
-        19-27 — по VPPout_id.
+        19-27 — по VPPout_id. Для задачи 5 (llm/info_krs_task5.md)
+        вариантов и подтверждений нет: шаг 2 «Выполняется очистка
+        территории» проходит по одному разу на каждую зону списка zones
+        (ZONE_CLEAN_INTERVAL_SEC на зону, navigation — номер текущей
+        зоны, в taskProgress — полный каталог зон со статусами), поле
+        task_id необязательное.
         Изменение рассылается подписчикам. Повторная постановка при наличии
         задачи в списке (выполняется или завершена) отклоняется ошибкой
         ValueError: завершённая задача удаляется из списка только снятием.
@@ -614,11 +763,13 @@ class FakeKrsClient:
         :param payload: taskInputPayload — поля постановки задачи 1
                         (task_id, taskNum, basket_id, cargoWeight),
                         задачи 3 (task_id, taskNum, VPP_id, Refueling
-                        (необязательное), CargoPresent, basket_id) или
+                        (необязательное), CargoPresent, basket_id),
                         задачи 4 (task_id, taskNum, VPPin_id, VPPout_id,
                         Refueling (необязательное), CargoPresent,
-                        CargoFromBVS, basket_id); либо объект с флагом
-                        finish (снятие) или approved (подтверждение шага)
+                        CargoFromBVS, basket_id) или задачи 5 (taskNum,
+                        zones; task_id — необязательное); либо объект
+                        с флагом finish (снятие) или approved
+                        (подтверждение шага)
         :raises ValueError: невалидный payload или задача уже в списке
         """
         # команда остановки: флаг finish не требует полей постановки задачи
@@ -652,12 +803,21 @@ class FakeKrsClient:
                 self.task_input["CargoFromBVS"], self.task_input["Refueling"],
                 self.task_input["CargoPresent"]),
                 "error_step": None, "error_text": None, "weighted_differs": False}
+        elif isinstance(payload, dict) and payload.get("taskNum") == TASK_NUM_CLEANUP:
+            self.task_input = self._validate_payload_cleanup(payload)
+            # задача 5: шаг 2 проходит по одному разу на каждую зону списка
+            # zones (ZONE_CLEAN_INTERVAL_SEC на зону), затем возврат на
+            # базу (шаги 3-4)
+            self.variant = {"sequence": (0, 1) + (CLEAN_STEP_5,) * len(self.task_input["zones"])
+                            + (3, FINAL_STEP_5),
+                            "error_step": None, "error_text": None, "weighted_differs": False}
         else:
             self.task_input = self._validate_payload(payload)
             # вариант последовательности шагов задачи 1 выбирается по task_id
             self.variant = KRS_VARIANTS.get(self.task_input["task_id"], VARIANT_DEFAULT)
         self.current_step = self.variant["sequence"][0]
         self.weighted_load = None
+        self.cleanup_pass = 0
         self.finished = False
         self._frozen = False
         self._approval.clear()
@@ -679,6 +839,7 @@ class FakeKrsClient:
         self.task_input = None
         self.current_step = None
         self.weighted_load = None
+        self.cleanup_pass = 0
 
     def stop_task(self) -> None:
         """Снятие задачи из списка (команда finish) — единственный способ
@@ -729,7 +890,8 @@ class FakeKrsClient:
             raise ValueError(f"Неверное значение поля в taskInputPayload: {ex}") from ex
         if task_num != TASK_NUM_RECEIVE:
             raise ValueError(f"Заглушка выполняет только задачу 1 (Приём груза в АСС), "
-                             f"задачу 3 (Подготовка БВС к вылету) или задачу 4 (Приём БВС), "
+                             f"задачу 3 (Подготовка БВС к вылету), задачу 4 (Приём БВС) "
+                             f"или задачу 5 (Проведение очистки территории), "
                              f"получена задача {task_num}")
         if not CARGO_WEIGHT_MIN <= cargo_weight <= CARGO_WEIGHT_MAX:
             raise ValueError(
@@ -907,6 +1069,54 @@ class FakeKrsClient:
             "basket_id": basket_id,
         }
 
+    @staticmethod
+    def _validate_payload_cleanup(payload: dict) -> dict:
+        """Проверка taskInputPayload задачи 5 «Проведение очистки
+        территории» (llm/info_krs_task5.md).
+
+        Поле task_id необязательное: в примерах протокола задачи 5 его
+        нет — при присутствии сохраняется (taskInput возвращается клиенту
+        как есть), при отсутствии не добавляется, а task_id ровера
+        остаётся null. zones — непустой список номеров зон очистки из
+        полного каталога ALL_ZONES (3, 4, 9, 26, 27, 28, 29) без
+        повторов.
+
+        :raises ValueError: отсутствует поле, неверный тип или значение
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("taskInputPayload должен быть объектом")
+        try:
+            task_num = int(payload["taskNum"])
+            zones_raw = payload["zones"]
+        except KeyError as ex:
+            raise ValueError(f"Отсутствует поле {ex.args[0]} в taskInputPayload") from ex
+        except (TypeError, ValueError) as ex:
+            raise ValueError(f"Неверное значение поля в taskInputPayload: {ex}") from ex
+        if task_num != TASK_NUM_CLEANUP:
+            raise ValueError(f"Заглушка выполняет только задачу {TASK_NUM_CLEANUP} "
+                             f"(Проведение очистки территории)")
+        if not isinstance(zones_raw, (list, tuple)) or not zones_raw:
+            raise ValueError("zones должен быть непустым списком зон очистки, "
+                            "например [3, 26, 27]")
+        zones: list[int] = []
+        for zone_raw in zones_raw:
+            try:
+                zone = int(zone_raw)
+            except (TypeError, ValueError) as ex:
+                raise ValueError(f"Неверное значение зоны очистки в taskInputPayload: {ex}") from ex
+            if zone not in ALL_ZONES:
+                raise ValueError(f"Неизвестная зона очистки {zone}: доступные зоны "
+                                 f"{list(ALL_ZONES)}")
+            zones.append(zone)
+        if len(set(zones)) != len(zones):
+            raise ValueError("Зоны очистки не должны повторяться")
+        result: dict = {"taskNum": task_num, "zones": zones}
+        # task_id необязательное: при отсутствии не добавляется в taskInput
+        task_id = payload.get("task_id")
+        if task_id is not None:
+            result["task_id"] = str(task_id)
+        return result
+
     # --- подтверждение шага оператором (задачи 3 и 4) ---
     def _approve_step(self, payload: dict) -> None:
         """Подтверждение оператором текущего шага задачи (флаг approved).
@@ -932,7 +1142,8 @@ class FakeKrsClient:
             raise ValueError(f"Отсутствует поле {ex.args[0]} в taskInputPayload") from ex
         except (TypeError, ValueError) as ex:
             raise ValueError(f"Неверное значение поля в taskInputPayload: {ex}") from ex
-        if task_id != self.task_input["task_id"]:
+        # task_id берётся через get: у задачи 5 поле необязательное
+        if task_id != self.task_input.get("task_id"):
             raise ValueError("task_id подтверждения не совпадает с выполняемой задачей")
         if task_num != self.task_input["taskNum"]:
             raise ValueError("taskNum подтверждения не совпадает с выполняемой задачей")
@@ -992,6 +1203,11 @@ class FakeKrsClient:
         """
         task_def = self._task_def()
         self.current_step = step
+        # задача 5: очередной проход шага 2 — начинается очистка следующей
+        # зоны списка zones (navigation ровера и статусы зон в taskProgress
+        # вычисляются по счётчику проходов cleanup_pass)
+        if self.task_input.get("taskNum") == TASK_NUM_CLEANUP and step == CLEAN_STEP_5:
+            self.cleanup_pass += 1
         # взвешивание — только в задаче приёма груза (весы АСС)
         if task_def["weight_step"] is not None and step == task_def["weight_step"]:
             if self.variant["weighted_differs"]:
