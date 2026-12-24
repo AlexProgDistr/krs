@@ -7,20 +7,24 @@ llm/info_krs_task2.md).
 накопительный словарь, как в gates/light/conditioning). Заглушка КРС
 (services/mock_krs.py) имитирует по llm/info_krs_task2.md задачу 2 для
 ровера R001: шаги 0-7 (totalSteps 8) с интервалом STEP_INTERVAL_SEC
-(12 с). Груз в ячейке хранения всегда есть (в payload нет поля выбора
-ветки): последовательность 0-1-2-3-4-5-7, шаг 5 ведёт сразу к
+(12 с). По умолчанию груз в ячейке хранения есть (в payload нет поля
+выбора ветки): последовательность 0-1-2-3-4-5-7, шаг 5 ведёт сразу к
 финальному шагу 7, аварийный шаг 6 (груз отсутствует — сообщение в СВП)
-не достигается. Подтверждений оператора у задачи 2 нет: approved на
-любом шаге — ошибка. Взвешивания нет: поля weightedLoad в taskProgress
-нет (оно присутствует только в задаче приёма груза в АСС). lift в
-taskProgress — на шагах 2, 3, 4 (ровер поднял рохлю). taskAlarms и
-faults всегда пусты. Заряд батареи R001 — 100% в начале задачи и -1%
-каждые CHARGE_INTERVAL_SEC (20 с) до её окончания. Завершённая задача
-остаётся в списке: снапшот "tasks": [] автоматически не приходит —
-только по снятию командой finish.
+не достигается. Служебный task_id "12121" (TASK2_EMPTY_ID заглушки)
+имитирует пустую ячейку: последовательность 0-1-6-7 — шаг 6
+«Формирование сообщение в СВП», ошибки error в сокет при этом нет
+(сообщение уходит в СВП, а не клиенту). Подтверждений оператора у
+задачи 2 нет: approved на любом шаге — ошибка. Взвешивания нет: поля
+weightedLoad в taskProgress нет (оно присутствует только в задаче приёма
+груза в АСС). lift в taskProgress — на шагах 2, 3, 4 нормальной
+последовательности (ровер поднял рохлю). taskAlarms и faults всегда
+пусты. Заряд батареи R001 — 100% в начале задачи и -1% каждые
+CHARGE_INTERVAL_SEC (20 с) до её окончания. Завершённая задача остаётся
+в списке: снапшот "tasks": [] автоматически не приходит — только по
+снятию командой finish.
 
 ВНИМАНИЕ: тест меняет глобальное состояние заглушки (KRS_MOCK переживает
-переподключения): сценарии 4-6 выполняют задачи и к концу теста заряд
+переподключения): сценарии 4-7 выполняют задачи и к концу теста заряд
 ровера R001 меньше 100. Каждый прогон — против свежезапущенного сервера.
 
 Сценарии (llm/info_krs_task2.md):
@@ -45,6 +49,10 @@ faults всегда пусты. Заряд батареи R001 — 100% в на�
 6. снятие на середине      -> во время шага 3 finish: tasks [], ровер
                             idle, повторный finish — no-op, тишина
                             (шаги и заряд остановлены), getStatus жив
+7. вариант «груз           -> setTask с task_id "12121": шаги 0-1-6-7,
+   отсутствует»               шаг 6 «Формирование сообщение в СВП», без
+                            lift и weightedLoad, ошибки в сокет нет;
+                            снятие finish -> tasks []
 """
 
 import asyncio
@@ -76,6 +84,12 @@ TASK_PAYLOAD = {
 # Последовательность шагов задачи 2: груз в ячейке есть — нормальный
 # путь 0-1-2-3-4-5-7 (шаг 5 ведёт сразу к шагу 7, шаг 6 не проходится)
 SEQUENCE = [0, 1, 2, 3, 4, 5, 7]
+
+# Вариант «груз отсутствует»: служебный task_id "12121" (TASK2_EMPTY_ID
+# заглушки) имитирует пустую ячейку — шаг 1 уходит на шаг 6 «Формирование
+# сообщение в СВП», последовательность 0-1-6-7 (шаги 2-5 пропущены)
+TASK_PAYLOAD_EMPTY = dict(TASK_PAYLOAD, task_id="12121")
+SEQUENCE_EMPTY = [0, 1, 6, 7]
 
 # Шаги, на которых ровер поднял рохлю (lift присутствует в taskProgress)
 LIFT_STEPS = (2, 3, 4)
@@ -452,13 +466,58 @@ async def main() -> None:
         msg = await recv_snapshot(ws, 5)
         check("getStatus после снятия: tasks []", msg.get("tasks") == [], msg.get("tasks"))
 
+    # 7. Вариант «груз отсутствует»: служебный task_id "12121" — шаги 0-1-6-7
+    print("\n7) Вариант «груз отсутствует»: setTask с task_id '12121' — шаги 0-1-6-7")
+    async with websockets.connect(URL) as ws:
+        await ws.send(json.dumps({"getStatus": 0}))
+        msg = await recv_snapshot(ws, 5)
+        check("подписка перед вариантом: tasks пуст", msg.get("tasks") == [],
+              msg.get("tasks"))
+        payload = TASK_PAYLOAD_EMPTY
+        await ws.send(json.dumps({"setTask": payload}))
+        msg = await recv_snapshot(ws, 5)
+        check_task2_state("шаг 0: ровер busy, заряд снова 100", msg, 0,
+                          busy=True, charge=CHARGE_FULL, payload=payload)
+        # цикл шагов: шаг 1 уходит на шаг 6, шаги 2-5 пропущены
+        step_times: dict[int, float] = {0: time.monotonic()}
+        steps_seen = [0]
+        last_step = 0
+        while last_step != FINAL_STEP:
+            msg = await recv_snapshot(ws, RECV_TIMEOUT_SEC)
+            tp = None if "error" in msg else task_progress(msg)
+            step = tp["currentStep"] if tp else None
+            if step == last_step:
+                continue  # тик заряда: шаг не менялся
+            expected = SEQUENCE_EMPTY[SEQUENCE_EMPTY.index(last_step) + 1]
+            if step != expected:
+                violations.append(f"вариант '12121': лишний шаг {last_step} -> {step}")
+            step_times[step] = time.monotonic()
+            delta = step_times[step] - step_times[last_step]
+            if abs(delta - STEP_INTERVAL_SEC) > STEP_TOLERANCE_SEC:
+                violations.append(
+                    f"вариант '12121': интервал {last_step}->{step}: {delta:.1f} с")
+            check_task2_state(f"шаг {step}", msg, step, busy=(step != FINAL_STEP),
+                              payload=payload)
+            steps_seen.append(step)
+            last_step = step
+        check("последовательность варианта «груз отсутствует» (шаги 2-5 пропущены)",
+              steps_seen == SEQUENCE_EMPTY, steps_seen)
+        # снимаем задачу, возвращая заглушку в исходное состояние
+        await ws.send(json.dumps({"setTask": {
+            "task_id": payload["task_id"], "taskNum": 2, "finish": True}}))
+        msg = await recv_snapshot(ws, 5)
+        status = rover_status(msg, ROVER_TASK)
+        check("снятие после варианта: tasks [], ровер idle",
+              msg.get("tasks") == [] and status.get("state") == "idle", msg)
+
     # Итог: нарушения инвариантов во всех сообщениях теста
     print("\nИнварианты протокола во всех сообщениях теста")
     if violations:
         print(f"[FAIL] нарушения: {violations}")
     else:
         print("[OK] нарушений нет: аварий не было, R002 не менялся, "
-              "шаги и заряд соответствуют протоколу, шаг 6 не проходился")
+              "шаги и заряд соответствуют протоколу, шаг 6 проходится "
+              "только в варианте '12121'")
 
     print("\nТест завершён")
 
