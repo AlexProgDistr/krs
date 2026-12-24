@@ -223,7 +223,7 @@ CARGO_WEIGHT_MAX = 150.0
 # (исполняются в вариантах 2 и 4)
 STEP_DESC: dict[int, str] = {
     0: "Ожидание начала выполнения задачи. Контрольная проверка систем, выбор ровера и т.п.",
-    1: "Перемещение ровера в зону погрузки (ПВХ)",
+    1: "Перемещение ровера в зону погрузки (ППВГ)",
     2: "Ровер в зоне погрузки. Поиск корзины",
     3: "Корзина найдена. Взятие груза и оценка веса",
     4: "Вес груза в норме. Перемещение ровера с грузом в АСС далее шаг 6. Если не в норме то шаг 5",
@@ -234,8 +234,8 @@ STEP_DESC: dict[int, str] = {
     8: "Вес и центр масс груза в допустимых пределах. Помещение груза в ячейку хранения.",
     9: "Ровер в АСС. Груз принят. Далее шаг 14.",
     10: "Вес или центр масс груза не в допустимых пределах. Формирование сообщения об ошибке "
-        "и передача его в СВП. Перемещение груза на площадку временного хранения (ПВХ)",
-    11: "Разгрузка на площадку временного хранения (ПВХ)",
+        "и передача его в СВП. Перемещение груза на площадку выдачи груза (ППВГ)",
+    11: "Разгрузка на площадку выдачи груза (ППВГ)",
     12: "Перемещение ровера в АСС",
     13: "Ровер в АСС. Груз не принят",
     14: "Задача приёма груза в АСС окончена",
@@ -245,18 +245,18 @@ STEP_DESC: dict[int, str] = {
 # (таблица «Значение полей на разных этапах (шагах) задачи», llm/info_krs.md)
 STEP_ROVER: dict[int, tuple[int, int, int]] = {
     0: (NAV_ASS, LIFT_DOWN, LOADED_EMPTY),
-    1: (33, LIFT_DOWN, LOADED_EMPTY),
-    2: (32, LIFT_DOWN, LOADED_EMPTY),
-    3: (32, LIFT_UP, LOADED_USEFUL),
-    4: (38, LIFT_UP, LOADED_USEFUL),
-    5: (38, LIFT_DOWN, LOADED_EMPTY),
+    1: (22, LIFT_DOWN, LOADED_EMPTY),
+    2: (8, LIFT_DOWN, LOADED_EMPTY),
+    3: (8, LIFT_UP, LOADED_USEFUL),
+    4: (25, LIFT_UP, LOADED_USEFUL),
+    5: (25, LIFT_DOWN, LOADED_EMPTY),
     6: (NAV_ASS, LIFT_UP, LOADED_USEFUL),
     7: (NAV_ASS, LIFT_DOWN, LOADED_EMPTY),
     8: (NAV_ASS, LIFT_UP, LOADED_USEFUL),
     9: (NAV_ASS, LIFT_DOWN, LOADED_EMPTY),
-    10: (33, LIFT_UP, LOADED_USEFUL),
-    11: (32, LIFT_UP, LOADED_USEFUL),
-    12: (38, LIFT_DOWN, LOADED_EMPTY),
+    10: (22, LIFT_UP, LOADED_USEFUL),
+    11: (8, LIFT_UP, LOADED_USEFUL),
+    12: (25, LIFT_DOWN, LOADED_EMPTY),
     13: (NAV_ASS, LIFT_DOWN, LOADED_EMPTY),
     14: (NAV_ASS, LIFT_DOWN, LOADED_EMPTY),
 }
